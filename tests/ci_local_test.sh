@@ -245,6 +245,29 @@ for name in mixed-committed ignored mixed-history; do
     echo "ci_local_test: checked control $name"
 done
 
+# History must include paths whose blobs were already named at another path.
+for name in shared-empty newline-folder; do
+    new_secret_case "control-$name"
+    : > empty.txt
+    git add empty.txt
+    git commit -qm 'add empty file'
+    folder=d
+    if [ "$name" = newline-folder ]; then
+        folder=$'d\nfolder'
+    fi
+    mkdir "$folder"
+    control="$folder/.gitleaksignore"
+    : > "$control"
+    git add "$control"
+    git commit -qm 'add control file'
+    git rm -q "$control"
+    git commit -qm 'remove control file'
+    expect "control $name" rejected bash scripts/ci-local.sh
+    grep -F -x -q 'ci-local: the history holds a gitleaks control file; this repo uses none' \
+        "$tmp/output" || fail "control $name: no history refusal"
+    echo "ci_local_test: checked control $name"
+done
+
 # Host fixtures isolate prerequisite checks from the checker tests themselves.
 repo="$tmp/host"
 mkdir -p "$repo/tests" "$tmp/stubs"

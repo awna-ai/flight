@@ -52,6 +52,15 @@ if [ "$listing" -eq 0 ]; then
                 ;;
         esac
     done < "$tmp/history-paths"
+    git log --all -m --format= --name-only -z | tr '[:upper:]' '[:lower:]' > "$tmp/history-touched-paths"
+    while IFS= read -r -d '' path; do
+        case "${path##*/}" in
+            .gitleaksignore | .gitleaks.toml)
+                echo 'ci-local: the history holds a gitleaks control file; this repo uses none' >&2
+                exit 1
+                ;;
+        esac
+    done < "$tmp/history-touched-paths"
 fi
 
 # Exit 75 means this host cannot run the gate, so a remote gate moves on to a Mac.
