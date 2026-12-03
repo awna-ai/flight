@@ -2,8 +2,11 @@ use super::limits::*;
 
 /// Whether text contains only plain text controls (newlines and tabs).
 pub fn is_plain_text(s: &str) -> bool {
-    s.chars()
-        .all(|c| (!c.is_control() || matches!(c, '\n' | '\t')) && !is_invisible(c))
+    s.chars().all(is_plain_char)
+}
+
+fn is_plain_char(c: char) -> bool {
+    (!c.is_control() || matches!(c, '\n' | '\t')) && !is_invisible(c)
 }
 
 fn is_invisible(c: char) -> bool {
@@ -120,4 +123,17 @@ pub fn is_variable_name(s: &str) -> bool {
         && (s.as_bytes()[0].is_ascii_uppercase() || s.starts_with('_'))
         && s.bytes()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// Remove text rejected by the contract's plain text rule.
+pub fn plain_text_lossy(s: &str) -> String {
+    s.chars().filter(|c| is_plain_char(*c)).collect()
+}
+/// Return a prefix within the byte cap, ending at a character boundary.
+pub fn cut_at_char(s: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }

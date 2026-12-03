@@ -18,8 +18,28 @@ allowlist, runs your command in a fresh working folder, and posts the result or 
   commands pass it on, and Flight adds a floor that the allowlist can't remove.
 - **Held by default.** A result that writes anywhere, such as a pull request review or a reply in the room, waits for
   `flight approve` unless you choose otherwise for that flight.
-- **Any provider.** Ready-made commands will ship for two common coding agents. You can write your own for anything
-  else.
+- **Any provider.** Use a [ready-made command](#ready-made-commands) or write your own for anything else.
+
+## Ready-made commands
+
+`flight-claude` runs Claude Code (`claude`) in restricted mode, with a checked tool list, permission rules that
+refuse anything outside them without asking, no MCP servers, no slash commands and no session persistence.
+Its optional `allow` file holds only permission rules, with an optional `$schema` string. The command passes the
+checked rules as JSON, never the file's path; settings passed on the command line still apply in restricted mode.
+Without an allowlist, it grants no tools.
+
+```json
+{ "permissions": { "allow": ["Read", "Grep(./**)"], "deny": ["Read(./secrets/**)"], "ask": [] } }
+```
+
+`flight-codex` runs Codex (`codex`) in its read-only sandbox, without user config, exec rules, project instructions,
+skills, hooks, apps, plugins, memories or session persistence. It takes no allowlist. Its sandbox stops writes but
+not reads, so keep its results held. Codex still loads `$CODEX_HOME/AGENTS.md`; to keep that file out, list
+`CODEX_HOME` in the flight's `env` and point it at a separate agent home you prepare yourself with its sign-in.
+
+Both commands accept only an optional `--model <name>`. They read `task.json` on standard input, fence each untrusted
+item with a fresh random code, and write one `result.json` on standard output, including on refusal or failure.
+The runner's time limit kills the whole process group, including the agent.
 
 ## What Flight can't promise
 

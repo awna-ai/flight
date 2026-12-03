@@ -1,0 +1,16 @@
+[package]
+name = "flight-claude"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "flight-claude"
+path = "src/main.rs"
+
+[dependencies]
+flight-core = { path = "../flight-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

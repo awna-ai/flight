@@ -3,6 +3,16 @@
 The decisions this repo was founded on (2026-12-03). Newer decisions go above them. `SECURITY.md` holds the controls
 each one leads to.
 
+## 2026-12-03: D12. The ready-made commands pass the checked rules, never the person's file, and fence untrusted text with a fresh code
+
+The restricted-mode command's allowlist holds only permission rules, passed as checked JSON rather than a file
+path: settings supplied on the command line still apply in restricted mode. The tool list comes from the allow
+rules and never names the skill tool. Untrusted text is cleaned of controls and invisible characters and fenced
+with a random 128-bit code checked absent from the text, ignoring ASCII case.
+
+The read-only sandbox command takes no allowlist. Neither command keeps its own timer: the runner's process-group
+kill limits the command and its agent together.
+
 ## 2026-12-03: D11. The run is one process group, bounded, recorded before it starts
 
 The command runs as its own process group in a fresh `0o700` folder, with standard error discarded and standard

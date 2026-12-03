@@ -95,6 +95,7 @@ The command reads one `task.json` on standard input and writes one `result.json`
 standard output. Exit 0 needs a result with status `done`; otherwise the run failed.
 Exit 2 is refused whatever it printed within the bound, and exit 3 means failed.
 Every other exit, including termination by a signal, means failed.
+The ready-made commands always print a result, even on refusal or failure.
 
 ### Run records
 

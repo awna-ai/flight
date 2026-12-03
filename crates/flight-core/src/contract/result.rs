@@ -103,3 +103,18 @@ pub fn outcome_from_exit(code: Option<i32>) -> CommandOutcome {
         _ => CommandOutcome::Failed,
     }
 }
+
+/// The only safe way to write a result, mirroring encode_task.
+pub fn encode_result(
+    result: &CommandResult,
+    action: Action,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ContractError> {
+    result.validate(action)?;
+    let bytes = serde_json::to_vec(result)?;
+    check(
+        bytes.len() <= max_bytes.min(RESULT_MAX_BYTES),
+        "the result is too large",
+    )?;
+    Ok(bytes)
+}
