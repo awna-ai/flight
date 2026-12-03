@@ -21,9 +21,28 @@ allowlist, runs your command in a fresh working folder, and posts the result or 
 - **Any provider.** Ready-made commands will ship for two common coding agents. You can write your own for anything
   else.
 
+## What Flight can't promise
+
+- **It can't enforce rules inside an agent.** What a model may do is up to its provider, through the allowlist your
+  command passes on. The ready-made commands pass the strongest restrictions their agent offers.
+- **A command you write yourself is outside the floor.** Flight still gives it a cleared environment, a fresh working
+  folder and a time limit, but it can't check what your command lets an agent do.
+- **`flight approve` trusts anything running as you.** That includes your own command, if your allowlist lets it run
+  a shell. A command that can run a shell as you can already reach everything `approve` would use, so keep shell rules
+  out of the allowlists you give to work from other people. `flight check` warns about them.
+
+The threat model is [`.ai/SECURITY.md`](.ai/SECURITY.md).
+
 ## Platforms
 
 macOS and Linux.
+
+## Development
+
+`bash scripts/ci-local.sh` is the whole gate: there is no hosted CI. It runs shellcheck, a check for private terms,
+gitleaks, and the Rust checks once the workspace exists. A missing tool is skipped with a note; `FLIGHT_STRICT=1`
+makes it a failure. The term check reads a list kept outside the repo, from `$FLIGHT_TERMS_FILE` or
+`~/.config/flight-dev/terms.txt`, and skips with a note when there is none.
 
 ## License
 

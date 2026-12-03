@@ -1,0 +1,63 @@
+# Decisions: flight
+
+The decisions this repo was founded on (2026-12-03). Newer decisions go above them. `SECURITY.md` holds the controls
+each one leads to.
+
+## 2026-12-03: D8. The gate is local
+
+The repo has no hosted CI. A change lands on `main` only after `bash scripts/ci-local.sh` passes on the machine that
+lands it: shellcheck, the term check, gitleaks, and, once the Cargo workspace exists, `cargo fmt`, `cargo clippy` with
+warnings denied and `cargo test`, all locked. A tool missing on that machine is skipped with a note, unless
+`FLIGHT_STRICT=1`, which makes a missing tool a failure. The repo is public and names no private term: a list kept
+outside the repo (`$FLIGHT_TERMS_FILE`, by default `~/.config/flight-dev/terms.txt`) is checked against the tree, every
+path, every ref and the whole history, and `scripts/term-check.sh --message <file>` checks a commit message before
+the commit.
+
+## 2026-12-03: D7. `approve` needs no confirmation the command can't give
+
+`flight approve` and the companion's socket trust any process running as the person, the person's own command
+included. A confirmation the command can't give was considered and not built: a command that can run a shell as the
+person already holds the person's `gh` sign-in and the Radio socket, so it can post the review or the reply itself,
+and a confirmation on `approve` would stop nothing it couldn't do anyway. A command that can't run a shell can't reach
+the socket. So the controls are the ready-made commands' allowlist floor and `flight check`'s warning on a shell rule,
+and the trust is a named gap (`SECURITY.md` X3). Revisit if Flight ever holds a credential, or a step, that the
+command can't otherwise reach.
+
+## 2026-12-03: D6. Fetched content is untrusted, and only the diff is reviewed
+
+A pull request's title, body and diff and a CI log are written by other people and reach a model. They are labelled
+untrusted in `task.json`, with the requester's note, and the ready-made commands fence them. Version 1 reviews the
+diff only (bounded), never a checkout of the pull request's code, so nothing from the pull request runs.
+
+## 2026-12-03: D5. Writes are held by default
+
+Every write waits for `flight approve`: a review on GitHub and every room summary, because a summary is model output
+over a private repository or a CI log. A flight may choose `post = "direct"` (the runner posts at once) or
+`post = "command"` (the person's command posts and the runner only replies in the room). An omitted `post` is held. A
+held result expires after 7 days; `approve` refuses a closed pull request or a moved head.
+
+## 2026-12-03: D4. Requests are typed room posts, and each gets one answer
+
+A request is a Radio room post holding one JSON object (`flight/request/1`) that names the member it asks. The
+companion polls the rooms it reads with `read --since`. Only the addressee answers. Before it runs a request, a
+companion posts a claim and runs only if its claim has the lowest `seq`, so a person with companions on two computers
+gets one answer. Until requester keys are checked, a companion takes requests only from rooms on its own computer.
+
+## 2026-12-03: D3. The command runs in a cleared environment and a fresh folder
+
+The command is an argv, never a shell line. It runs in its own process group, killed as a group on its time limit and
+on every error, in a new 0700 working folder under the companion's state folder that holds only what the runner
+fetched. Its environment is a fixed base plus the variable names its flight lists, whose values come from the
+service's environment file and are never logged. A service doesn't see a login shell, so nothing is read from one.
+
+## 2026-12-03: D2. Each person writes their own allowlist; the runner adds a floor
+
+A flight may name a tool allowlist in its provider's own format. The ready-made commands pass it on with the
+strongest restriction flags their agent offers and never a mode that skips permissions. The runner can't enforce rules
+inside an agent; that is the provider's job.
+
+## 2026-12-03: D1. The person's command is the only extension point
+
+Flight is provider-agnostic. A flight's command does the work, and how it signs in to its provider is the person's
+business. Flight never asks for, stores or reads a provider token. Ready-made commands ship for two common coding
+agents; anyone may write their own.

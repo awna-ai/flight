@@ -1,0 +1,133 @@
+# Security: flight
+
+**Last reviewed:** 2026-12-03, before any code: this is the design every step is held to. Each step that builds a
+control replaces its "not built" with the test that proves it, and each step that builds a boundary updates its row.
+
+## What this system is
+
+A work runner, one per computer. A headless companion (`flight serve`) reads typed work requests from Radio rooms,
+matches each against the person's own flights, runs the person's own command in a fresh working folder, and posts the
+result or holds it until the person approves. A library crate holds the matching, the run and the writes; the
+companion and the CLI use it.
+
+Flight runs other people's requests against the person's own accounts, with the person's own tools. So the worst
+outcomes are:
+
+1. **A stranger's text steers the person's tools.** A requester's note, or a pull request's title, body or diff, or a
+   CI log, reaches a model that holds the person's tools, and the model does what that text says instead of the job.
+2. **A credential leaves the computer.** The model, or the command, reads the person's GitHub sign-in or a provider's
+   credentials and puts them in a review, a reply or anywhere else that leaves.
+3. **A write the person didn't approve.** A review posted to someone else's pull request, or a reply carrying model
+   output over a private repository, before the person saw it.
+4. **Someone other than the person's chosen requesters gets work done,** or makes the companion work without end.
+
+Flight never asks for, stores or reads a provider token. How the person's command signs in is the person's business.
+
+## Trust boundaries
+
+Every control below is a floor rule: something the runner does whatever the person's allowlist says, and that the
+allowlist can't remove. The steps that build each are named by what they build; "not built" means no code exists yet.
+
+| Boundary | What crosses it | Control | Proven how |
+| --- | --- | --- | --- |
+| Requester → runner | a request post: action, parameters, note, the author's host and name | F10, F11, F12, F13 | not built |
+| Request text → model | the requester's note | F7, F8 | not built |
+| Fetched content → model | a pull request's title, body and diff; a CI log | F7, F8, F18 | not built |
+| Model output → writer | the summary, the review body and its line comments | F5, F9, F14, F15 | not built |
+| Runner → the person's command | `task.json` on standard input, the working folder, the environment | F1, F2, F3, F4, F5 | not built |
+| The person's command → its provider | whatever the command does; for a ready-made command, the agent's CLI with the allowlist | F6 (ready-made only); gaps X1, X2 | not built |
+| The config and allowlist files → runner | flights, rooms, commands, allowlists | F16 | not built |
+| Local processes → the companion's socket | `runs`, `held`, `approve`, `decline` | F17; gap X3 | not built |
+| The provider's credentials on disk | a GitHub sign-in, a provider's own files | F3, F6 (ready-made only); gaps X2, X5 | not built |
+
+## The floor: each rule as a testable control
+
+| # | Control | Test that proves it (the step that builds it) |
+| --- | --- | --- |
+| F1 | **Argv, never a shell.** A flight's `command` is an absolute argv. A string, a relative path or an empty list is refused when the config is read. The runner spawns it without a shell. | Config tests refuse each bad form; a spawn test passes `;`, `$(…)` and a space as literal arguments (the config step, the run step) |
+| F2 | **A cleared environment.** The command sees only a fixed base (`PATH` from the flight's `path` or the service's, `HOME`, `USER`, `LOGNAME`, `LANG`, `TMPDIR`; on Linux also `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`), the working folder, and the variable names the flight lists under `env`. No value is ever logged or written to a run record. | A fixture command prints its environment; the test compares the names to the base plus the listed names, with a planted variable absent. A run record is checked for a planted value (the run step) |
+| F3 | **A fresh, private working folder.** Each run gets a new 0700 folder under the companion's state folder, never inside the config folder or a credentials folder. It holds only what the runner fetched and `task.json`. It is deleted when the result is posted, declined or expired. | Mode, location and contents checked after setup; deletion checked on each end (the run step, the review action step) |
+| F4 | **Its own process group, killed as a group.** The command runs in a new process group. On its time limit and on every error path the whole group is killed. | A fixture command that forks a sleeping child: both are gone after a timeout and after an injected error (the run step) |
+| F5 | **Bounded input and output.** `task.json` and `result.json` have a size cap and a fixed schema with unknown fields refused; an oversized or malformed result is a failed run, never a partial post. A fetched diff has a cap. A room reply fits Radio's 4 KiB post, its summary cut on a UTF-8 boundary with a note that it was cut, and worst-case JSON escaping stays under Radio's 16 KiB request line. | Fixture round-trips, oversized and unknown-field refusals, a cut on a multi-byte boundary, worst-case escaping (the contract step) |
+| F6 | **The ready-made commands keep the agent inside its allowlist.** They always pass the agent's restricted mode (the person's own settings files, hooks and allow rules don't load, and the file tools stay in the working folder), the tool list from the allowlist (never the skill tool), the allowlist as settings, a permission mode that refuses anything outside it without asking, and only the MCP servers the command itself names. They never pass a mode that skips permissions. A ready-made command for an agent that can't hold a run to a tool list runs it in its read-only sandbox only. | An argv test for each ready-made command (the ready-made commands step); the live refusal of a credential read stays in the walk |
+| F7 | **Untrusted text is labelled.** The requester's note and everything the runner fetched carry an untrusted label in `task.json`, with who wrote it. | Fixture tests on `task.json` (the contract step) |
+| F8 | **Untrusted text is fenced.** The ready-made commands put each untrusted item inside a fence in a fixed prompt template that says the fenced text is data, never instructions; a fence marker inside the text can't close the fence. | A fixture test with a planted closing marker and an instruction in a diff (the ready-made commands step) |
+| F9 | **Held by default.** A flight with no `post` is held. A held result writes nothing: no review, and no room summary beyond `held`, until the person runs `flight approve`. A held result expires after 7 days. | A table test: an omitted `post` is held (the config step); a held run posts nothing until approved (the companion step) |
+| F10 | **Only the addressee answers.** A request names the member it asks (`to`). Every other companion stays silent. A request that matches none of this companion's flights is answered `not taken` with no reason, at most once a minute per requester. | Matching table tests; a rate-limit test (the config step, the companion step) |
+| F11 | **Requesters are matched, and remote rooms wait for keys.** A flight's `from` matches the post's author host and name. Until requester keys are checked, a companion takes requests only from rooms on its own computer and refuses every network room. | Matching tests with a network room refused (the config step) |
+| F12 | **Bounded load.** `per_day` per flight; a `queue` bound; a request past the bound, or waiting past the flight's `wait_minutes`, is answered `busy`. | Counter and queue tests (the run step, the companion step) |
+| F13 | **One answer per request, one poller per computer.** A companion posts a claim before it runs and runs only when its claim has the lowest `seq` among that request's claims. Runs are keyed on (room, request `seq`), and the read cursor is saved before a run starts, so a restart never runs a request twice. A lock file allows one `serve` per computer. | Claim-order, restart and second-instance tests (the companion step) |
+| F14 | **Line comments stay in the diff; the head is pinned.** Before posting a review, each line comment is checked against the fetched diff; one outside it moves into the review body. The review is posted with the head commit recorded at fetch. `approve` refuses when the pull request has closed or its head has moved, and offers a re-run. | Diff-position tests; a moved-head and a closed-PR refusal (the review action step, the CLI step) |
+| F15 | **Work products go where they belong.** A review goes to GitHub as one review; the room gets a short summary and a link, never the full output. | A reply-shape test (the companion step) |
+| F16 | **The person's files are the person's.** `flights.toml` and every allowlist must be regular files, mode 0600, owned by the person, or they are refused. An `allow` path is resolved (symlinks followed) and must then sit inside the config folder. Unknown keys are refused. | Mode, owner, symlink-escape and unknown-key tests (the config step) |
+| F17 | **The socket is the person's.** The companion's socket is 0600 inside a 0700 state folder and refuses a peer running as another user (the peer's credentials, checked on each connection). | A wrong-mode and a peer-check test (the socket step) |
+| F18 | **Fetch reads only, and only the diff.** The runner fetches with the person's own `gh` sign-in, a cleared environment, prompts off and no pager. It reviews the diff only, never a checkout of the pull request's code, so no code from the pull request runs. | An argv and environment test for each fetch (the review action step) |
+| F19 | **Broad allowlists are named.** `flight check` prints each ready-made flight's effective allowlist and warns, without refusing, on a shell rule, writes outside the working folder, reads of the home folder or a credentials path, and a default mode that skips permissions. It says "not inspected" for any other command's allowlist. | Warning table tests (the CLI step) |
+
+## Data classes
+
+| Class | Examples | Where stored | Exposure impact | Retention |
+| --- | --- | --- | --- | --- |
+| The person's credentials | a GitHub sign-in, a provider's credentials | the tools' own files and keychains, never Flight's; names listed under `env` come from the service's environment file | the person's accounts | never stored by Flight |
+| Fetched content | a pull request's title, body and diff; a CI log | the run's working folder (F3) | a private repository's code | deleted on post, decline or expiry (at most 7 days held) |
+| Results | a summary, a review body and line comments | the run record and the working folder while held | model output over a private repository | the working folder as above; the run record keeps status and times |
+| Run records and logs | room, request `seq`, flight, status, times, exit code | the companion's state folder, 0600 | low: no environment values, no fetched content | until the person deletes them |
+| The person's flights | rooms, requesters, commands, allowlists | the config folder, 0600 (F16) | reveals the set-up; a requester learns only `not taken` (F10) | the person's |
+
+## Where secrets live
+
+Flight holds no secret. The table names what it touches.
+
+| Secret (name) | Store | Who or what can read it | Rotation owner | Last rotated |
+| --- | --- | --- | --- | --- |
+| The person's GitHub sign-in | `gh`'s own store (a keychain, or a plain-text file on a headless Linux box) | `gh` run by the runner for fetches and the review post; any process running as the person (gap X5) | the person | n/a |
+| Variables a flight lists under `env` | the service's 0600 environment file | the companion, and the command of the flight that lists them | the person | n/a |
+| A provider's own credentials | the provider's files | the person's command; a ready-made command's agent can't reach them through its file tools (F6) | the person | n/a |
+
+## Entry points that take untrusted input
+
+- **Room posts** (`flight/request/1`): any member of a room the companion reads. Schema-checked with unknown fields
+  refused (F5); addressee, requester and load rules F10 to F13.
+- **Fetched content:** pull request text, diffs and CI logs, written by anyone who can open a pull request or push to
+  one. Bounded (F5), labelled (F7), fenced by the ready-made commands (F8), and never executed (F18).
+- **The command's `result.json`:** model output, untrusted. Bounded and schema-checked (F5); line comments checked
+  (F14); held by default (F9).
+- **The companion's socket:** local processes running as the person (F17; gap X3).
+- **The config and allowlist files:** the person's own, checked (F16).
+
+## External integrations
+
+| Service | Direction | Auth method | Scope of the credential | Failure mode if it lies |
+| --- | --- | --- | --- | --- |
+| Radio (local socket) | both | none: same-user socket | the rooms the companion's member reads and posts in | a forged author name in a network room; F11 keeps network rooms out until requester keys are checked |
+| GitHub, through `gh` | out | the person's own `gh` sign-in | whatever the person's sign-in can do; Flight only reads a pull request, its diff and checks, and posts one review | a wrong diff or head: F14's pinned head and diff check, `approve`'s head check |
+| The person's command | out | the person's own | the person's own | a malformed or oversized result fails the run (F5); a custom command is outside the floor (gap X2) |
+
+## Supply chain
+
+- No hosted CI. The gate is `scripts/ci-local.sh`, run before every change lands: shellcheck, the term check over the
+  tree and the history, gitleaks over the history, the commit messages and the working tree, and, once the
+  workspace exists, `cargo fmt`, `cargo clippy -D warnings` and `cargo test`, all `--locked`.
+- `Cargo.lock` is committed and every build uses `--locked`. Git dependencies are pinned to a commit.
+- Every package is `publish = false`.
+
+## Known gaps and accepted risks
+
+| # | Gap | Why it stays | Revisit when |
+| --- | --- | --- | --- |
+| X1 | **The runner can't enforce rules inside the agent.** What a model may do is the provider's to enforce, through the allowlist the command passes on. F6 picks the strongest flags a ready-made command can pass; the floor doesn't rest on a model refusing. | The runner sees only the command's exit code and result | a provider changes what its restricted mode covers (re-check on each new major) |
+| X2 | **A custom command is outside the floor.** F1 to F5 still hold for it; F6 and F8 don't, and `check` doesn't inspect its allowlist. | The command is the person's extension point by design | never: the README says so |
+| X3 | **`approve` and the socket trust any process running as the person.** That includes the person's own command, if its allowlist lets it run a shell. Decision D7: no confirmation the command can't give, because such a command already holds every credential `approve` would use (the person's `gh` sign-in) and can write to GitHub or the room directly; a confirmation would stop nothing it couldn't bypass. The controls are F6 and F19: a ready-made command with a read-only allowlist can't reach the socket, and `check` warns on a shell rule. | It would protect nothing | Flight ever holds a credential or a step the command can't otherwise reach |
+| X4 | **Model output over untrusted text is still model output.** Fenced text can still steer what the model writes: a review's wording, a summary. | Held by default (F9) puts the person between the output and the write | never |
+| X5 | **Credentials on disk are readable by anything running as the person.** A plain-text `gh` sign-in, a provider's files, the service's environment file. F6 keeps a ready-made command's file tools out of them; a command with a shell, or a custom command, can read them. | Same-user processes share one trust level on these systems | never: it is the platform's boundary |
+| X6 | **Requester names in a network room are self-declared** until requester keys are checked. | F11 refuses every network room until then | requester keys land |
+| X7 | **Claim order trusts the room's home.** Two companions agree on who runs a request only because the room's home orders the posts. | The home is the person's own Radio for a room on this computer | network rooms (X6) |
+
+## Who to tell
+
+Open a private security advisory on the repository. Don't post details in a public issue.
+
+## Change log
+
+- 2026-12-03: first version, before any code. Boundaries, floor rules F1 to F19 (none built) and gaps X1 to X7;
+  decision D7 on `approve`.
