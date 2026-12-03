@@ -12,6 +12,9 @@ A run record keyed on room and request seq is created exclusively before the run
 request. Records and the log hold no environment value, argv or output. `per_day` is a rolling 24 hours counted
 from the records. The companion runs one request at a time, and the wait queue's bounds answer `busy`.
 
+Nothing else in the process may reap the run's children. Records are synced to disk before the command starts.
+A damaged record counts toward every flight's `per_day` while in the window (fail closed).
+
 ## 2026-12-03: D10. The config is TOML, read only from the person's private file, and matching says as little as it can
 
 TOML passes through `toml` 0.9.12, pinned exactly, then JSON so it reaches the contract's one decoder. The config

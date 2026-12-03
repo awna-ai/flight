@@ -35,7 +35,7 @@ allowlist can't remove. The steps that build each are named by what they build; 
 | Request text → model | the requester's note | F7, F8 | not built |
 | Fetched content → model | a pull request's title, body and diff; a CI log | F7, F8, F18 | not built |
 | Model output → writer | the summary, the review body and its line comments | F5, F9, F14, F15 | not built |
-| Runner → the person's command | `task.json` on standard input, the working folder, the environment | F1, F2, F3, F4, F5 | run tests (F1's spawn, F2, F3, F4, F5's result) |
+| Runner → the person's command | `task.json` on standard input, the working folder, the environment | F1, F2, F3, F4, F5 | run tests (F1's spawn, F2, F3's folder and its removal on a failed, timed-out or refused run, F4, F5's result) |
 | The person's command → its provider | whatever the command does; for a ready-made command, the agent's CLI with the allowlist | F6 (ready-made only); gaps X1, X2, X8, X9 | not built |
 | The config and allowlist files → runner | flights, rooms, commands, allowlists | F16 | config tests (F16) |
 | Local processes → the companion's socket | `runs`, `held`, `approve`, `decline` | F17; gap X3 | not built |
@@ -46,7 +46,7 @@ allowlist can't remove. The steps that build each are named by what they build; 
 | # | Control | Test that proves it (the step that builds it) |
 | --- | --- | --- |
 | F1 | **Argv, never a shell.** A flight's `command` is an absolute argv. A string, a relative path or an empty list is refused when the config is read. The runner spawns it without a shell. | Config tests refuse each bad form; a spawn test passes `;`, `$(…)` and a space as literal arguments (the config step, the run step) |
-| F2 | **A cleared environment.** The command sees only a fixed base (`PATH` from the flight's `path` or the service's, `HOME`, `USER`, `LOGNAME`, `LANG`, `TMPDIR`; on Linux also `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`), the working folder, and the variable names the flight lists under `env`. No value is ever logged or written to a run record. | A fixture command prints its environment; the test compares the names to the base plus the listed names, with a planted variable absent. The run record and the run's log line are checked for a planted value (the run step) |
+| F2 | **A cleared environment.** The command sees only a fixed base (`PATH` from the service's environment, `HOME`, `USER`, `LOGNAME`, `LANG`, `TMPDIR`; on Linux also `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`), the working folder, and the variable names the flight lists under `env`. No value is ever logged or written to a run record. | A fixture command prints its environment; the test compares the names to the base plus the listed names, with a planted variable absent. The run record and the run's log line are checked for a planted value (the run step) |
 | F3 | **A fresh, private working folder.** Each run gets a new 0700 folder under the companion's state folder, never inside the config folder or a credentials folder. It holds only what the runner fetched. It is deleted when the result is posted, declined or expired, and at once when the run fails, times out or is refused. | Mode, location and contents checked after setup; deletion checked on each end: posted, declined, expired, failed, timed out, refused (the run step, the review action step) |
 | F4 | **Its own process group, killed as a group.** The command runs in a new process group. On its time limit and on every error path the whole group is killed. | A fixture command that forks a sleeping child: both are gone after a timeout and after an injected error (the run step) |
 | F5 | **Bounded input and output.** `task.json` and `result.json` have a size cap and a fixed schema with unknown fields refused; an oversized or malformed result is a failed run, never a partial post. A fetched diff and a fetched CI log each have a cap. A room reply fits Radio's 4 KiB post, its summary cut on a UTF-8 boundary with a note that it was cut, and worst-case JSON escaping stays under Radio's 16 KiB request line. | Fixture round-trips, oversized and unknown-field refusals, a cut on a multi-byte boundary, worst-case escaping (the contract step) |
@@ -144,6 +144,7 @@ Flight holds no secret. The table names what it touches.
 | X10 | **Extended ACLs aren't read.** The owner and mode checks read the mode bits only. On macOS an ACL entry can let another user write a 0600 file or a 0700 folder and still show 0600 or 0700. | Such an entry has to be added by the person or their administrator, or inherited from a folder that has one. | The CLI's `check` step, which can refuse a config file or folder carrying an ACL. |
 | X11 | **The folder checks hold at load only.** Only the config folder and the folders below it must be the person's, and the folder walk down to an allowlist runs once, at load. A run reopens its allowlist by path with `open_private_file`, which checks the final file only. A parent of the config folder writable by someone else lets them move the folder aside between the load and that reopen; the file opened must still be the person's private file. | The default folders sit in the person's home, and the folders below the config folder were checked at load and are writable only by the person; a person who points `XDG_CONFIG_HOME` at a shared place takes that on. | The run step, if it reopens anything but an allowlist, or reopens through a path the load did not check. |
 | X12 | **A process that leaves its process group escapes the group kill.** A command's child that starts its own session or group (`setsid`) is not killed with the group. If it holds the output open, the run fails after a 2-second grace, but the process keeps running as the person. | A process group is the portable unit on macOS and Linux; the command is the person's own | Linux runs move into a cgroup (a later step) |
+| X13 | **The command can change its own run records.** It runs as the person, so a command that may write outside its working folder (no sandbox, or one that covers the state folder) can delete or rewrite records and the log. A request delivered again could then run again, or the `per_day` count could drop. | One user, one trust level (as X5) | the companion runs commands as a separate user or in a sandbox it controls |
 
 ## Who to tell
 
@@ -152,7 +153,8 @@ details, and the owners will reply with one.
 
 ## Change log
 
-- 2026-12-03: the run step builds the command boundary, bounded process groups, private working folders, run records and wait bounds. Gap X12 records processes that leave the group.
-
+- 2026-12-03: the run step builds the command boundary, bounded process groups, private working folders, run
+  records and wait bounds. Gaps X12 and X13 record processes that leave the group and a command that changes its
+  own records.
 - 2026-12-03: first version, before any code. Boundaries, floor rules F1 to F21 (none built) and gaps X1 to X9;
   decision D7 on `approve`.

@@ -105,8 +105,15 @@ impl StateDir {
         if !path.is_absolute() {
             return Err(RunError("not an absolute path"));
         }
-        make_private(path)?;
-        let canonical = path.canonicalize()?;
+        let canonical = match path.canonicalize() {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => path
+                .parent()
+                .ok_or(RunError("not an absolute path"))?
+                .canonicalize()?
+                .join(path.file_name().ok_or(RunError("not an absolute path"))?),
+            Err(e) => return Err(e.into()),
+        };
         match config_dir.canonicalize() {
             Ok(c) if canonical.starts_with(&c) || c.starts_with(&canonical) => {
                 return Err(RunError("the state folder overlaps the config folder"));
@@ -115,6 +122,7 @@ impl StateDir {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
         };
+        make_private(path)?;
         for sub in ["work", "runs"] {
             make_private(&path.join(sub))?;
         }
@@ -208,6 +216,8 @@ pub fn run(flight: &FlightConfig, task: &Task, workdir: Workdir) -> Ran {
         Duration::from_secs(u64::from(task.limits.minutes) * 60),
     )
 }
+/// The caller must not reap this run's children: do not ignore SIGCHLD or install
+/// a handler that calls waitpid(-1).
 pub fn run_with(
     flight: &FlightConfig,
     task: &Task,
@@ -288,6 +298,7 @@ fn execute(
             return;
         }
     };
+    ran.status = RunStatus::Failed(FailReason::Spawn);
     let mut guard = ChildGuard {
         child,
         reaped: false,
@@ -351,17 +362,17 @@ fn execute(
             }
         }
         if status.is_none() {
-            match exited(&guard.child) {
+            match guard.exited() {
                 Ok(true) => match guard.reap() {
                     Ok(s) => {
                         status = Some(s);
                         reaped_at = Some(Instant::now());
                     }
-                    Err(_) => break Some(FailReason::Setup),
+                    Err(_) => break Some(FailReason::Spawn),
                 },
                 Ok(false) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => (),
-                Err(_) => break Some(FailReason::Setup),
+                Err(_) => break Some(FailReason::Spawn),
             }
         }
         if status.is_some() && eof {
@@ -415,7 +426,21 @@ struct ChildGuard {
     reaped: bool,
 }
 impl ChildGuard {
+    fn exited(&mut self) -> std::io::Result<bool> {
+        let result = exited(&self.child);
+        if result
+            .as_ref()
+            .is_err_and(|e| e.raw_os_error() == Some(libc::ECHILD))
+        {
+            self.reaped = true;
+        }
+        result
+    }
     fn reap(&mut self) -> std::io::Result<ExitStatus> {
+        if self.reaped {
+            return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+        }
+        self.exited()?;
         let result = kill_and_reap(&mut self.child);
         if result.is_ok() {
             self.reaped = true;
@@ -461,4 +486,75 @@ fn kill_and_reap(child: &mut Child) -> std::io::Result<ExitStatus> {
         libc::kill(child.id() as libc::pid_t, libc::SIGKILL);
     }
     child.wait()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gone(pid: u32) -> bool {
+        // SAFETY: signal zero only probes the supplied process id.
+        unsafe {
+            libc::kill(pid as libc::pid_t, 0) == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        }
+    }
+
+    #[test]
+    fn externally_reaped_child_disarms_guard() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            exited(&child).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        let mut guard = ChildGuard {
+            child,
+            reaped: false,
+        };
+        assert_eq!(
+            guard.exited().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert!(guard.reaped, "externally reaped child must disable signals");
+        assert_eq!(guard.reap().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    }
+
+    #[test]
+    fn dropping_guard_kills_leader_and_child() {
+        let file = std::env::temp_dir().join(format!("flight-guard-{}", std::process::id()));
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 60 & echo $! > \"$1\"; sleep 60", "sh"])
+            .arg(&file)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let leader = child.id();
+        let guard = ChildGuard {
+            child,
+            reaped: false,
+        };
+        let start = Instant::now();
+        let background = loop {
+            if let Ok(s) = fs::read_to_string(&file)
+                && let Ok(pid) = s.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        };
+        drop(guard);
+        let start = Instant::now();
+        while !(gone(leader) && gone(background)) && start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = fs::remove_file(file);
+        assert!(gone(leader), "leader survived guard drop");
+        assert!(gone(background), "background child survived guard drop");
+    }
 }

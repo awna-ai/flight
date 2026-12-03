@@ -76,6 +76,8 @@ impl Records {
         let bytes =
             serde_json::to_vec(&record).map_err(|_| RunError("the run could not be stored"))?;
         file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::File::open(self.state.join("runs"))?.sync_all()?;
         Ok(record)
     }
     pub fn finish(&self, record: &RunRecord, ran: &Ran, now: u64) -> Result<RunRecord, RunError> {
@@ -104,6 +106,19 @@ impl Records {
         };
         let bytes = serde_json::to_vec(&final_record)
             .map_err(|_| RunError("the run could not be stored"))?;
+        let mut log = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.state.join("runs.log"))
+            .map_err(|_| RunError("the run log is not private"))?;
+        let meta = log
+            .metadata()
+            .map_err(|_| RunError("the run log is not private"))?;
+        if !meta.is_file() || meta.uid() != effective_uid() || meta.mode() & 0o077 != 0 {
+            return Err(RunError("the run log is not private"));
+        }
         let temporary = self
             .state
             .join("runs")
@@ -120,20 +135,9 @@ impl Records {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&temporary)?;
         file.write_all(&bytes)?;
+        file.sync_all()?;
         fs::rename(&temporary, self.path(&key))?;
-        let mut log = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.state.join("runs.log"))
-            .map_err(|_| RunError("the run log is not private"))?;
-        let meta = log
-            .metadata()
-            .map_err(|_| RunError("the run log is not private"))?;
-        if !meta.is_file() || meta.uid() != effective_uid() || meta.mode() & 0o077 != 0 {
-            return Err(RunError("the run log is not private"));
-        }
+        fs::File::open(self.state.join("runs"))?.sync_all()?;
         let mut line = bytes;
         line.push(b'\n');
         log.write_all(&line)?;
@@ -182,10 +186,14 @@ impl Records {
             let Some(key) = RunKey::from_file_stem(stem) else {
                 continue;
             };
-            if let Ok(Some(record)) = self.get(&key)
-                && record.flight == flight
-                && record.started >= since
-            {
+            let counts = match self.get(&key) {
+                Ok(Some(record)) => record.flight == flight && record.started >= since,
+                _ => {
+                    let metadata = fs::symlink_metadata(entry.path())?;
+                    metadata.mtime() >= 0 && metadata.mtime() as u64 >= since
+                }
+            };
+            if counts {
                 count = count.saturating_add(1);
             }
         }

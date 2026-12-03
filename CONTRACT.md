@@ -93,15 +93,16 @@ fails the run. When the command exits, every process left in its group is killed
 
 The command reads one `task.json` on standard input and writes one `result.json` on
 standard output. Exit 0 needs a result with status `done`; otherwise the run failed.
-Exit 2 is refused whatever it printed, and exit 3 means failed. Every other exit,
-including termination by a signal, means failed.
+Exit 2 is refused whatever it printed within the bound, and exit 3 means failed.
+Every other exit, including termination by a signal, means failed.
 
 ### Run records
 
-One record per (room, request seq) is written before the command starts, so a request
-never runs twice. It holds room, seq, flight, times, status, reason, exit code and
-signal, never an environment value, argv, output or fetched content. `per_day` counts
-records started in the last 24 hours.
+The companion begins one record per (room, request seq) before it creates the working
+folder and starts the command, so a request never runs twice. It holds room, seq,
+flight, times, status, reason, exit code and signal, never an environment value, argv, output or fetched content. `per_day` counts
+records started in the last 24 hours. A damaged record counts toward every flight's
+`per_day` while its modification time is in the window.
 
 ### task.json
 

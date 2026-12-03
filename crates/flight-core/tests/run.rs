@@ -142,6 +142,7 @@ fn state_refuses_public_symlink_relative_and_overlapping_folders() {
             "the state folder overlaps the config folder"
         );
     }
+    assert!(!config.join("state").exists());
 }
 #[test]
 fn done_receives_exact_stdin_and_working_directory() {
@@ -445,16 +446,21 @@ fn state_refuses_unsafe_subfolders() {
 }
 #[test]
 fn work_is_private_with_permissive_umask() {
-    let status = std::process::Command::new("/bin/sh")
+    let output = std::process::Command::new("/bin/sh")
         .args([
             "-c",
             "umask 000; exec \"$1\" --exact state_and_work_are_private_and_exclusive",
             "sh",
         ])
         .arg(std::env::current_exe().unwrap())
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success());
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("1 passed")
+    );
 }
 #[test]
 fn escaped_output_helper() {

@@ -77,7 +77,24 @@ fn finish_records_status_and_private_log() {
     ] {
         let k = RunKey::new("desk", seq).unwrap();
         let started = r.begin(&k, "alex", 100).unwrap();
+        let mut altered = started.clone();
+        altered.started += 1;
+        assert_eq!(
+            r.finish(&altered, &ran(status), 101).unwrap_err().phrase(),
+            "a run record is damaged"
+        );
         let done = r.finish(&started, &ran(status), 101).unwrap();
+        assert_eq!(
+            r.finish(&started, &ran(status), 102).unwrap_err().phrase(),
+            "the run is already finished"
+        );
+        assert_eq!(
+            fs::read_to_string(s.path().join("runs.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            seq as usize
+        );
         assert_eq!(done.status, expected);
         assert_eq!(done.reason.as_deref(), reason);
         assert_eq!(done.ended, Some(101));
@@ -116,14 +133,27 @@ fn damaged_records_and_symlinks_are_refused() {
         .path()
         .join("runs")
         .join(format!("{}.json", k.file_stem()));
-    fs::write(t.0.join("target"), "{}").unwrap();
+    let valid = r.begin(&k, "alex", 1).unwrap();
+    fs::rename(&p, t.0.join("target")).unwrap();
+    assert_eq!(
+        fs::read(t.0.join("target")).unwrap(),
+        serde_json::to_vec(&valid).unwrap()
+    );
+    fs::set_permissions(t.0.join("target"), fs::Permissions::from_mode(0o600)).unwrap();
     symlink(t.0.join("target"), &p).unwrap();
     assert_eq!(r.get(&k).unwrap_err().phrase(), "a run record is damaged");
     assert!(r.begin(&k, "alex", 1).is_err());
     fs::remove_file(&p).unwrap();
     let rec = r.begin(&k, "alex", 1).unwrap();
     symlink(t.0.join("target"), s.path().join("runs.log")).unwrap();
-    assert!(r.finish(&rec, &ran(RunStatus::Refused), 2).is_err());
+    let before = fs::read(t.0.join("target")).unwrap();
+    assert_eq!(
+        r.finish(&rec, &ran(RunStatus::Refused), 2)
+            .unwrap_err()
+            .phrase(),
+        "the run log is not private"
+    );
+    assert_eq!(fs::read(t.0.join("target")).unwrap(), before);
     fs::remove_file(&p).unwrap();
     for bad in ["{}".to_string(), "x".repeat(4097)] {
         fs::write(&p, bad).unwrap();
@@ -146,7 +176,18 @@ fn rolling_count_filters_flight_window_and_damaged_records() {
     }
     fs::write(s.path().join("runs/r-6465736b-5.json"), "bad").unwrap();
     fs::write(s.path().join("runs/unrelated.json"), "bad").unwrap();
-    assert_eq!(r.started_since("alex", 100).unwrap(), 2);
+    assert_eq!(r.started_since("alex", 100).unwrap(), 3);
+    assert_eq!(r.started_since("sam", 100).unwrap(), 2);
+    let old = s.path().join("runs/r-6465736b-6.json");
+    fs::write(&old, "bad").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(old)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(99)))
+        .unwrap();
+    assert_eq!(r.started_since("alex", 100).unwrap(), 3);
+    assert_eq!(r.started_since("sam", 100).unwrap(), 2);
 }
 #[test]
 fn environment_value_never_reaches_records() {
@@ -199,4 +240,25 @@ fn environment_value_never_reaches_records() {
                 .contains("invented-marker-value")
         );
     }
+}
+
+#[test]
+fn refused_log_preserves_started_record() {
+    let t = Temp::new();
+    let s = t.state();
+    let r = Records::new(&s);
+    let k = RunKey::new("desk", 1).unwrap();
+    let started = r.begin(&k, "alex", 100).unwrap();
+    let log = s.path().join("runs.log");
+    fs::write(&log, "").unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        r.finish(&started, &ran(RunStatus::Refused), 101)
+            .unwrap_err()
+            .phrase(),
+        "the run log is not private"
+    );
+    assert_eq!(r.get(&k).unwrap(), Some(started.clone()));
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+    r.finish(&started, &ran(RunStatus::Refused), 102).unwrap();
 }
