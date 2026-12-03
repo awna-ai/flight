@@ -75,6 +75,9 @@ pub fn parse_config(bytes: &[u8]) -> Result<Config, ConfigError> {
     let invalid = || ConfigError("not valid TOML");
     let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
     let table: toml::Table = toml::from_str(text).map_err(|_| invalid())?;
+    if table.values().any(has_unsupported_value) {
+        return Err(invalid());
+    }
     let value = serde_json::to_value(&table).map_err(|_| invalid())?;
     let json = serde_json::to_vec(&value).map_err(|_| invalid())?;
     let config = crate::contract::decode_config_json(&json)?;
@@ -91,10 +94,20 @@ pub fn parse_config(bytes: &[u8]) -> Result<Config, ConfigError> {
     }
     Ok(config)
 }
+fn has_unsupported_value(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Float(_) | toml::Value::Datetime(_) => true,
+        toml::Value::Array(values) => values.iter().any(has_unsupported_value),
+        toml::Value::Table(table) => table.values().any(has_unsupported_value),
+        _ => false,
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedConfig {
     pub dir: PathBuf,
     pub config: Config,
+    /// Paths checked at load. Every later read must reopen with `open_private_file`,
+    /// never with a plain open.
     pub allow: Vec<Option<PathBuf>>,
 }
 /// Read the config and check its files against the given owner.
@@ -106,12 +119,13 @@ pub fn load_config_owned_by(dir: &Path, uid: u32) -> Result<LoadedConfig, Config
         return Err(invalid);
     }
     let private = "the config is not the person's private file";
-    let file = private_file(
-        &dir.join(CONFIG_FILE_NAME),
-        uid,
-        "the config is missing",
-        private,
-    )?;
+    let file = open_private_file(&dir.join(CONFIG_FILE_NAME), uid).map_err(|e| {
+        ConfigError(if e.phrase() == "the file is missing" {
+            "the config is missing"
+        } else {
+            private
+        })
+    })?;
     let mut bytes = Vec::new();
     file.take((CONFIG_MAX_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
@@ -125,12 +139,19 @@ pub fn load_config_owned_by(dir: &Path, uid: u32) -> Result<LoadedConfig, Config
             if path == dir || !path.starts_with(&dir) {
                 return Err(ConfigError("the allowlist is outside the config folder"));
             }
-            private_file(
-                &path,
-                uid,
-                "the allowlist is not the person's private file",
-                "the allowlist is not the person's private file",
-            )?;
+            let invalid = ConfigError("the allowlist folder is not the person's");
+            let parent = path.parent().ok_or(invalid)?;
+            let relative = parent.strip_prefix(&dir).map_err(|_| invalid)?;
+            let mut folder = dir.clone();
+            for component in relative.components() {
+                folder.push(component);
+                let meta = fs::symlink_metadata(&folder).map_err(|_| invalid)?;
+                if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+                    return Err(invalid);
+                }
+            }
+            open_private_file(&path, uid)
+                .map_err(|_| ConfigError("the allowlist is not the person's private file"))?;
             Some(path)
         } else {
             None
@@ -139,12 +160,12 @@ pub fn load_config_owned_by(dir: &Path, uid: u32) -> Result<LoadedConfig, Config
     }
     Ok(LoadedConfig { dir, config, allow })
 }
-fn private_file(
-    path: &Path,
-    uid: u32,
-    missing: &'static str,
-    private: &'static str,
-) -> Result<File, ConfigError> {
+/// Open a private regular file and check its opened handle.
+/// A path checked at load must be reopened with this function for every later read,
+/// never with a plain open.
+pub fn open_private_file(path: &Path, uid: u32) -> Result<File, ConfigError> {
+    let missing = "the file is missing";
+    let private = "the file is not the person's private file";
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)

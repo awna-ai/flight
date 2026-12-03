@@ -60,6 +60,11 @@ fn folders() {
             Some("relative"),
             "/home/alex/Library/Application Support/flight",
         ),
+        (
+            Platform::MacOs,
+            Some("/xdg"),
+            "/home/alex/Library/Application Support/flight",
+        ),
         (Platform::Linux, Some("/xdg"), "/xdg/flight"),
         (Platform::Linux, None, "/home/alex/.config/flight"),
         (Platform::Linux, Some(""), "/home/alex/.config/flight"),
@@ -215,12 +220,7 @@ fn parse_refusals() {
         format!("{VALID}limits = {{ extra = true }}").as_bytes(),
         "an unknown field",
     );
-    for cmd in [
-        "[\"flight-claude\"]",
-        "[\"./run\"]",
-        "[\"bin/run\"]",
-        "\"/bin/echo\"",
-    ] {
+    for cmd in ["[\"run\"]", "[\"./run\"]", "[\"bin/run\"]", "\"/bin/echo\""] {
         bad(
             VALID.replace("[\"/bin/echo\"]", cmd).as_bytes(),
             if cmd.starts_with('[') {
@@ -248,21 +248,139 @@ fn parse_refusals() {
     bad(&vec![b'#'; CONFIG_MAX_BYTES + 1], "the config is too large");
     bad(&[255], "not valid TOML");
     bad(b"[MARKER-7f3a", "not valid TOML");
-    for suffix in [
-        "limits = { per_day = -1 }",
-        "limits = { minutes = 1.5 }",
-        "limits = { minutes = 2026-12-03 }",
-    ] {
-        let text = format!("{VALID}{suffix}\n# MARKER-7f3a");
-        let e = parse_config(text.as_bytes()).unwrap_err();
-        assert!(matches!(
-            e.phrase(),
-            "a malformed field" | "an unknown field"
-        ));
-        assert!(!e.to_string().contains("MARKER-7f3a"));
-    }
+    bad(
+        format!("{VALID}limits = {{ per_day = -1 }}\n# MARKER-7f3a").as_bytes(),
+        "a malformed field",
+    );
     bad(
         VALID.replace("alex", "MARKER-7f3a\u{0001}").as_bytes(),
         "not valid TOML",
+    );
+}
+
+#[test]
+fn nested_allowlist_folders() {
+    let d = Folder::new("nested");
+    fs::create_dir_all(d.0.join("sub/deeper")).unwrap();
+    mode(&d.0.join("sub"), 0o700);
+    mode(&d.0.join("sub/deeper"), 0o700);
+    for folder in ["sub", "sub/deeper"] {
+        d.file(&format!("{folder}/list"), "", 0o600);
+        d.file(
+            CONFIG_FILE_NAME,
+            VALID.replace("repos =", &format!("allow = \"{folder}/list\"\nrepos =")),
+            0o600,
+        );
+        assert!(load_config(&d.0).is_ok());
+        for m in [0o777, 0o770, 0o702] {
+            mode(&d.0.join(folder), m);
+            assert_eq!(
+                load_config(&d.0).unwrap_err().phrase(),
+                "the allowlist folder is not the person's",
+                "{folder} {m:o}"
+            );
+        }
+        mode(&d.0.join(folder), 0o700);
+    }
+}
+#[test]
+fn intermediate_link_outside() {
+    let d = Folder::new("link-out");
+    let outside = Folder::new("target-out");
+    outside.file("list", "", 0o600);
+    symlink(&outside.0, d.0.join("sub")).unwrap();
+    d.file(
+        CONFIG_FILE_NAME,
+        VALID.replace("repos =", "allow = \"sub/list\"\nrepos ="),
+        0o600,
+    );
+    assert_eq!(
+        load_config(&d.0).unwrap_err().phrase(),
+        "the allowlist is outside the config folder"
+    );
+}
+#[test]
+fn allowlist_fifo() {
+    let d = Folder::new("fifo");
+    d.file(
+        CONFIG_FILE_NAME,
+        VALID.replace("repos =", "allow = \"list\"\nrepos ="),
+        0o600,
+    );
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(d.0.join("list"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    mode(&d.0.join("list"), 0o600);
+    assert_eq!(
+        load_config(&d.0).unwrap_err().phrase(),
+        "the allowlist is not the person's private file"
+    );
+}
+#[test]
+fn loaded_config_byte_cap() {
+    let d = Folder::new("cap");
+    let text = format!(
+        "{VALID}#{}",
+        "x".repeat(CONFIG_MAX_BYTES + 1 - VALID.len() - 1)
+    );
+    assert_eq!(text.len(), CONFIG_MAX_BYTES + 1);
+    d.file(CONFIG_FILE_NAME, text, 0o600);
+    assert_eq!(
+        load_config(&d.0).unwrap_err().phrase(),
+        "the config is too large"
+    );
+}
+macro_rules! invalid_toml {
+    ($name:ident, $text:expr) => {
+        #[test]
+        fn $name() {
+            bad($text.as_bytes(), "not valid TOML");
+        }
+    };
+}
+invalid_toml!(
+    network_nan,
+    VALID.replace("id = \"desk\"", "id = \"desk\"\nnetwork = nan")
+);
+invalid_toml!(
+    network_inf,
+    VALID.replace("id = \"desk\"", "id = \"desk\"\nnetwork = inf")
+);
+invalid_toml!(allow_nan, format!("{VALID}allow = nan"));
+invalid_toml!(
+    fingerprint_nan,
+    VALID.replace("name = \"sam\"", "name = \"sam\", fingerprint = nan")
+);
+invalid_toml!(
+    fingerprint_inf,
+    VALID.replace("name = \"sam\"", "name = \"sam\", fingerprint = -inf")
+);
+invalid_toml!(
+    minutes_float,
+    format!("{VALID}limits = {{ minutes = 1.5 }}")
+);
+invalid_toml!(
+    minutes_datetime,
+    format!("{VALID}limits = {{ minutes = 2026-12-03 }}")
+);
+invalid_toml!(
+    nested_array_float,
+    format!("{VALID}extra = [{{ nested = [nan] }}]")
+);
+
+#[test]
+fn private_file_owner() {
+    let d = Folder::new("owner");
+    d.file("list", "", 0o600);
+    let path = d.0.join("list");
+    assert_eq!(
+        open_private_file(&path, fs::metadata(&path).unwrap().uid() + 1)
+            .unwrap_err()
+            .phrase(),
+        "the file is not the person's private file"
     );
 }

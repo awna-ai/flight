@@ -163,12 +163,13 @@ exactly `LEFT` or `RIGHT`, and `body` is plain text of 1 to 8192 bytes.
 when that variable is absolute and nonempty, otherwise `~/.config/flight`. HOME must
 be absolute and nonempty on both platforms. macOS ignores XDG_CONFIG_HOME.
 The file is capped at 1 MiB. TOML is converted to JSON and passes the contract's
-single decoder, including its shape and unknown-field checks.
+single decoder, including its shape and unknown-field checks. Floats and datetimes are
+refused anywhere in the file.
 
 The canonical config folder must be the person's directory, without group or other
 write bits. The file must be regular, owned by the person, without group or other
-permission bits or special mode bits (0600 and 0400 pass). It is opened without
-following a symlink and checked through the opened handle before reading.
+permission bits or special mode bits (0600 and 0400 pass). The folder is canonicalized first; the final file component is never a symlink.
+The file is checked through the opened handle before reading.
 
 ```toml
 member = "alex"
@@ -201,7 +202,8 @@ each 1 to 4096 bytes without NUL. `env` defaults to an empty list of at most 32 
 each name is 1 to 128 bytes and matches `[A-Z_][A-Z0-9_]*`. `allow` is an optional
 relative path with the path rules above (`not a relative path` otherwise), resolved
 relative to the config folder. The canonical allowlist path must stay strictly inside
-that folder. The opened allowlist has the same regular-file, owner and mode checks,
+that folder. Every folder between the config folder and the allowlist must be the
+person's directory and not writable by group or others. The opened allowlist has the same regular-file, owner and mode checks,
 without following a final symlink. Its contents are not read at this step.
 
 `post` is `held`, `direct` or `command`; omitted means `held`. Held writes wait for the
@@ -283,5 +285,6 @@ settings in a minimal config.
 ways to read their types: they enforce the applicable size cap, walk the object shape,
 strictly decode the original JSON (preserving duplicate-field refusal), and validate.
 A direct `serde_json::from_*` of these types skips these boundary checks. The config's
-JSON decoder checks shape and structure; this version defines no config byte cap.
+JSON decoder checks shape and structure and has no cap of its own; the TOML reader
+applies `CONFIG_MAX_BYTES`.
 Non-Flight room messages remain `Ok(None)`.

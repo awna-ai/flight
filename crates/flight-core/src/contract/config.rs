@@ -169,7 +169,7 @@ impl Config {
 }
 
 /// The only safe way to read a config from JSON: shape walk, strict raw JSON decode,
-/// and validation. No config byte cap is defined by this version of the contract.
+/// and validation. The TOML reader applies `CONFIG_MAX_BYTES`; this JSON door has no cap of its own.
 pub fn decode_config_json(bytes: &[u8]) -> Result<Config, ContractError> {
     let value: serde_json::Value = serde_json::from_slice(bytes)?;
     decode::check_shape(&value)?;

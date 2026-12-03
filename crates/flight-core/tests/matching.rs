@@ -35,7 +35,7 @@ fn config() -> Config {
 }
 #[test]
 fn matching_table() {
-    for case in 0..18 {
+    for case in 0..25 {
         let mut c = config();
         let mut r = RequestPost {
             to: "alex".into(),
@@ -52,6 +52,7 @@ fn matching_table() {
         let mut author = "sam";
         let mut fingerprint = None;
         let key = "a".repeat(64);
+        let other_key = "b".repeat(64);
         match case {
             1 => network = Some("network"),
             2 => room = "unknown",
@@ -84,6 +85,31 @@ fn matching_table() {
                 r.to = "sam".into();
                 r.params.pr = 0;
             }
+            18 => {
+                let second = c.flight[0].clone();
+                c.flight[0].matches.action = Action::CiExplain;
+                c.flight.push(second);
+            }
+            19..=21 => {
+                let mut second = c.flight[0].matches.from[0].clone();
+                if case == 19 {
+                    c.flight[0].matches.from[0].host = "desk".into();
+                }
+                if case == 20 {
+                    c.flight[0].matches.from[0].name = "alex".into();
+                    second.host = "desk".into();
+                }
+                if case == 21 {
+                    c.flight[0].matches.from[0].fingerprint = Some(key.clone());
+                }
+                c.flight[0].matches.from.push(second);
+            }
+            22 => {
+                c.flight[0].matches.from[0].fingerprint = Some(key.clone());
+                fingerprint = Some(other_key.as_str());
+            }
+            23 => host = "Laptop",
+            24 => author = "Sam",
             _ => {}
         }
         let i = Incoming {
@@ -96,7 +122,11 @@ fn matching_table() {
         };
         let expected = match case {
             1..=4 | 16 | 17 => Decision::Ignore,
-            0 | 9 | 13 | 14 => Decision::Run {
+            18 => Decision::Run {
+                index: 1,
+                flight: &c.flight[1],
+            },
+            0 | 9 | 13 | 14 | 19 | 21 => Decision::Run {
                 index: 0,
                 flight: &c.flight[0],
             },
