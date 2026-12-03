@@ -113,8 +113,10 @@ impl Config {
             self.room.len() <= ROOMS_MAX && self.flight.len() <= FLIGHTS_MAX,
             "too many items",
         )?;
+        let mut rooms = std::collections::HashSet::new();
         for room in &self.room {
             check(is_room_id(&room.id), "not a room id")?;
+            check(rooms.insert(&room.id), "a duplicate name")?;
             if let Some(network) = &room.network {
                 check(is_network_id(network), "not a network id")?;
             }
@@ -137,8 +139,10 @@ impl Config {
                     check(is_fingerprint(fingerprint), "not a fingerprint")?;
                 }
             }
+            let mut repos = std::collections::HashSet::new();
             for repo in &flight.repos {
                 check(is_repository(repo), "not a repository")?;
+                check(repos.insert(repo.to_ascii_lowercase()), "a duplicate name")?;
             }
             check(
                 (1..=COMMAND_MAX_ARGS).contains(&flight.command.len())
@@ -152,6 +156,9 @@ impl Config {
                 check(is_variable_name(name), "not a variable name")?;
                 check(env.insert(name), "a duplicate name")?;
             }
+            if let Some(allow) = &flight.allow {
+                check(is_relative_path(allow), "not a relative path")?;
+            }
             flight.limits.validate()?;
         }
         // The next step checks command[0] is absolute, the config file's mode and owner,
@@ -159,4 +166,14 @@ impl Config {
         // and refusal of network rooms.
         Ok(())
     }
+}
+
+/// The only safe way to read a config from JSON: shape walk, strict raw JSON decode,
+/// and validation. No config byte cap is defined by this version of the contract.
+pub fn decode_config_json(bytes: &[u8]) -> Result<Config, ContractError> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    decode::check_shape(&value)?;
+    let config: Config = serde_json::from_slice(bytes)?;
+    config.validate()?;
+    Ok(config)
 }

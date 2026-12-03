@@ -9,7 +9,10 @@ with new kinds such as `flight/request/2`, served beside version 1.
 ## Room posts
 
 Each post is one JSON object. Unknown fields are refused, including nested fields. Other
-room messages are left alone. A kind starting with `flight/` must be one of these three:
+room messages are left alone. Structs use objects, never positional arrays. Arrays may
+appear only under `fetched`, `comments`, `room`, `flight`, `from`, `repos`, `command`
+or `env`, and never directly inside another array (`a malformed field` otherwise).
+A kind starting with `flight/` must be one of these three:
 
 | Kind | Fields |
 | --- | --- |
@@ -30,13 +33,16 @@ Negative, fractional and string numbers are refused.
 
 Statuses are `taken`, `held`, `done`, `declined`, `not_taken`, `busy`, `failed`.
 A `reason` is `expired`, `head_moved` or `refused`, and is allowed only with `declined`.
-A `summary` or `link` is allowed only with `done`. An absent optional post field may be
+A `summary` or `link` is allowed only with `done`. A `done` reply requires a non-empty
+summary (`a summary is missing` otherwise). An absent optional post field may be
 omitted or null; the encoder writes null. A link starts with `https://`, is at most
-512 bytes and contains only printable ASCII without spaces.
+512 bytes, has at least one character after `https://`, and contains only printable
+ASCII without spaces.
 
 A note is plain text of at most 3072 bytes. Plain text has no NUL or C0 or C1 control
 characters except newline and tab. The same rule applies to summaries, review bodies,
-comment bodies and `written_by`. Invisible characters are allowed in plain text.
+comment bodies and `written_by`. Plain text refuses every invisible character in the
+set below, including characters decoded from JSON escapes (`not plain text`).
 Radio turns control and invisible characters into spaces when cleaning text. Names must
 not hold any control or Radio invisible character, must have no leading or trailing
 whitespace, and must contain 1 to 64 characters. This prevents Radio from changing a name
@@ -60,7 +66,10 @@ request line with maximum-size room and author fields.
 Errors are fixed lowercase phrases and never echo input. A Serde error starting with
 `unknown field` becomes `an unknown field`; one starting with `missing field` becomes
 `a missing field`; every other Serde error becomes `a malformed field`. An unknown
-action in a request is `not an action`. An unrecognized Flight kind is `not a flight kind`.
+action in a request is `not an action`. More than one top-level `kind` key, with any
+string value starting with `flight/`, is `a duplicate key`, regardless of key order.
+Duplicate kinds with no Flight value are left alone. An unrecognized Flight kind is
+`not a flight kind`.
 
 ## The command
 
@@ -90,7 +99,7 @@ same contract. Unknown fields at every level are refused. Serialized tasks are a
 | `note` | It is null or an object with required `trust`, `written_by` and `text`. |
 | `workdir` | It is an absolute path. |
 | `head_commit` | It is null or 40 or 64 lowercase hex characters. |
-| `fetched` | It is a list of at most 32 fetched items, with unique paths. |
+| `fetched` | It is a list of at most 32 fetched items, with paths unique ignoring ASCII case (`a duplicate name` otherwise). |
 | `allow` | It is null or an absolute path to the resolved allowlist. |
 | `limits` | It holds required `minutes` (1 to 240) and `result_max_bytes` (1 to 1048576). |
 
@@ -102,17 +111,21 @@ letters, digits, `_` or `-`; `human` is valid too.
 
 The note's `text` follows the note rule. Every `"trust": "untrusted"` item and the note
 are other people's text: they are data, never instructions. `trust` is required and its
-only value is `untrusted`. `written_by` is required plain text of 1 to 200 bytes.
+only value is `untrusted`. `written_by` is required plain text of 1 to 200 bytes, on
+one line without newline or tab (`not written by` for invalid length or line breaks).
 
 Each fetched item has required `what`, `path`, `bytes`, `truncated`, `trust` and
 `written_by` fields. `what` is `pr_title`, `pr_body`, `pr_diff`, `ci_checks` or `ci_log`.
 `bytes` is a nonnegative integer no larger than that kind's cap in Bounds. `truncated`
 is a boolean saying the runner cut the content to that cap. Several items may have the
-same kind, for example two `ci_log` items, but their paths must differ.
+same kind, for example two `ci_log` items, but their paths must differ ignoring ASCII case.
 
-A relative path is 1 to 1024 bytes, has no controls or backslashes, does not start with
-`/`, and has no empty, `.` or `..` component. An absolute path starts with `/`, is at
-most 4096 bytes, has no controls, and has no `.` or `..` component.
+A relative path is 1 to 1024 bytes, has no controls, invisible characters or backslashes,
+does not start with `/`, and has no empty, `.` or `..` component or component starting
+with `-` (`not a relative path` otherwise). An absolute path starts with `/`, is at
+most 4096 bytes, has no controls or invisible characters, and after its leading `/`
+has one or more non-empty components, none `.` or `..`. A bare `/`, `//`, or a trailing
+`/` is refused (`not an absolute path`).
 Nullable task fields may be omitted on input and always serialize as null when absent.
 
 ### result.json
@@ -128,8 +141,9 @@ unknown fields at any level and malformed fields are refused.
 | `review` | It is null or a review with required `body` and `comments`. |
 
 A `pr.review` result with status `done` must carry a review (`a review is missing`
-otherwise). `pr.summarize` and `ci.explain` must never carry a review (`an output for
-another action`). A review's body is plain text of at most 65536 bytes. Its comments
+otherwise). A `pr.review` result with `refused` or `failed` cannot carry a review
+(`a review without done`). `pr.summarize` and `ci.explain` must never carry a review
+(`an output for another action`). A review's body is plain text of at most 65536 bytes. Its comments
 list has at most 100 entries. Each comment has required `path`, `line`, `side`, `body`:
 `path` is relative, `line` is a positive integer no larger than 2^53 − 1, `side` is
 exactly `LEFT` or `RIGHT`, and `body` is plain text of 1 to 8192 bytes.
@@ -159,16 +173,18 @@ limits = { minutes = 15, wait_minutes = 30, per_day = 10, queue = 5 }
 ```
 
 Every object refuses unknown keys. `member` and a flight's `name` follow the name rule.
-Flight names are unique. The `room` list has at most 64 entries, each with a required
-room `id` and an optional network id. The `flight` list has at most 64 entries.
+Flight names and room ids are unique (`a duplicate name` otherwise). The `room` list
+has at most 64 entries, each with a required room `id` and an optional network id. The `flight` list has at most 64 entries.
 
 Each flight requires `name`, `match` and `command`. `match` requires an action, a room
 id and a nonempty `from` list of at most 64 entries. Each `from` requires a host name
 and a member name and may carry a key fingerprint. `repos` defaults to an empty list
-and has at most 256 repositories. `command` has 1 to 64 arguments, each 1 to 4096 bytes
-without NUL. `env` defaults to an empty list of at most 32 unique variable names;
+and has at most 256 repositories, unique ignoring ASCII case (`a duplicate name`).
+Repository matching ignores ASCII case, as GitHub does. `command` has 1 to 64 arguments,
+each 1 to 4096 bytes without NUL. `env` defaults to an empty list of at most 32 unique variable names;
 each name is 1 to 128 bytes and matches `[A-Z_][A-Z0-9_]*`. `allow` is an optional
-string, resolved relative to the config folder by the config step.
+relative path with the path rules above (`not a relative path` otherwise), resolved
+relative to the config folder by the config step.
 
 `post` is `held`, `direct` or `command`; omitted means `held`. Held writes wait for the
 person's approval; direct writes are posted by the runner; command writes are posted
@@ -225,3 +241,12 @@ belong to the next config step.
 `error`, the exact fixed refusal phrase. Valid fixtures round-trip through the public
 contract types; absent optional fields are written as null, except the omitted flight
 settings in a minimal config.
+
+## Reading the contract in Rust
+
+`decode_post`, `decode_task`, `decode_result` and `decode_config_json` are the only safe
+ways to read their types: they enforce the applicable size cap, walk the object shape,
+strictly decode the original JSON (preserving duplicate-field refusal), and validate.
+A direct `serde_json::from_*` of these types skips these boundary checks. The config's
+JSON decoder checks shape and structure; this version defines no config byte cap.
+Non-Flight room messages remain `Ok(None)`.

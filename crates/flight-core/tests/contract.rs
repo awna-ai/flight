@@ -86,7 +86,7 @@ fn oversized_notes_and_posts_are_refused() {
 }
 #[test]
 fn escaped_posts_fit_radio_request_lines() {
-    for c in ['"', '\\', '\u{1}', '\u{7f}', '\u{200b}', 'é', '😀'] {
+    for c in ['"', '\\', '\n', '\t', 'é', '😀'] {
         let mut longest = None;
         for n in 0..=NOTE_MAX_BYTES / c.len_utf8() {
             if let Ok(body) = encode_post(&request(Some(c.to_string().repeat(n)))) {
@@ -94,6 +94,8 @@ fn escaped_posts_fit_radio_request_lines() {
             }
         }
         let body = longest.unwrap();
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert!(!value["note"].as_str().unwrap().is_empty(), "{c:?}");
         assert!(body.len() <= POST_BODY_MAX_BYTES);
         let line=serde_json::to_string(&json!({"v":1,"op":"post","room":"r".repeat(64),"author":{"kind":"a".repeat(40),"name":"😀".repeat(64)},"body":body})).unwrap();
         assert!(line.len() <= RADIO_REQUEST_LINE_MAX_BYTES);

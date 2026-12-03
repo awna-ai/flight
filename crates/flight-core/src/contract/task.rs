@@ -88,7 +88,10 @@ impl FetchedKind {
     }
 }
 fn written_by(s: &str) -> Result<(), ContractError> {
-    check((1..=200).contains(&s.len()), "not written by")?;
+    check(
+        (1..=200).contains(&s.len()) && !s.contains(['\n', '\t']),
+        "not written by",
+    )?;
     check(is_plain_text(s), "not plain text")
 }
 impl Task {
@@ -122,7 +125,10 @@ impl Task {
         let mut paths = std::collections::HashSet::new();
         for item in &self.fetched {
             check(is_relative_path(&item.path), "not a relative path")?;
-            check(paths.insert(&item.path), "a duplicate name")?;
+            check(
+                paths.insert(item.path.to_ascii_lowercase()),
+                "a duplicate name",
+            )?;
             check(
                 item.bytes <= item.what.max_bytes(),
                 "a fetched item over its cap",
@@ -146,9 +152,12 @@ pub fn encode_task(task: &Task) -> Result<Vec<u8>, ContractError> {
     check(bytes.len() <= TASK_MAX_BYTES, "the task is too large")?;
     Ok(bytes)
 }
-/// Refuse oversized task input before strict decoding and validation.
+/// The only safe way to read a task: size cap, shape walk, strict raw JSON decode,
+/// and validation.
 pub fn decode_task(bytes: &[u8]) -> Result<Task, ContractError> {
     check(bytes.len() <= TASK_MAX_BYTES, "the task is too large")?;
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    decode::check_shape(&value)?;
     let task: Task = serde_json::from_slice(bytes)?;
     task.validate()?;
     Ok(task)

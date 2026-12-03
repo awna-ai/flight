@@ -51,10 +51,16 @@ impl CommandResult {
             "a summary is missing",
         )?;
         match action {
-            Action::PrReview => check(
-                self.status != CommandOutcome::Done || self.review.is_some(),
-                "a review is missing",
-            )?,
+            Action::PrReview => {
+                check(
+                    self.review.is_none() || self.status == CommandOutcome::Done,
+                    "a review without done",
+                )?;
+                check(
+                    self.status != CommandOutcome::Done || self.review.is_some(),
+                    "a review is missing",
+                )?;
+            }
             Action::PrSummarize | Action::CiExplain => {
                 check(self.review.is_none(), "an output for another action")?
             }
@@ -79,9 +85,12 @@ impl CommandResult {
         Ok(())
     }
 }
-/// Strictly decode a bounded command result for its action.
+/// The only safe way to read a result: size cap, shape walk, strict raw JSON decode,
+/// and validation for its action.
 pub fn decode_result(bytes: &[u8], action: Action) -> Result<CommandResult, ContractError> {
     check(bytes.len() <= RESULT_MAX_BYTES, "the result is too large")?;
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    decode::check_shape(&value)?;
     let result: CommandResult = serde_json::from_slice(bytes)?;
     result.validate(action)?;
     Ok(result)

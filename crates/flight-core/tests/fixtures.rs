@@ -29,12 +29,9 @@ fn recorded_contract_round_trips_and_refuses_invalid_values() {
                 let action: Action = serde_json::from_value(fixture["action"].clone()).unwrap();
                 decode_result(&bytes, action).map(|result| serde_json::to_value(result).unwrap())
             }
-            "config" => serde_json::from_slice::<Config>(&bytes)
-                .map_err(ContractError::from)
-                .and_then(|config| {
-                    config.validate()?;
-                    Ok(serde_json::to_value(config).unwrap())
-                }),
+            "config" => {
+                decode_config_json(&bytes).map(|config| serde_json::to_value(config).unwrap())
+            }
             _ => panic!("unknown fixture type"),
         };
         if fixture["valid"] == true {

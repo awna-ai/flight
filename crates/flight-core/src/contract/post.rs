@@ -102,6 +102,10 @@ impl ResultPost {
             (self.summary.is_none() && self.link.is_none()) || self.status == Status::Done,
             "a summary or link without done",
         )?;
+        check(
+            self.status != Status::Done || self.summary.as_ref().is_some_and(|s| !s.is_empty()),
+            "a summary is missing",
+        )?;
         if let Some(summary) = &self.summary {
             check(is_plain_text(summary), "not plain text")?;
         }
@@ -131,7 +135,8 @@ pub(crate) fn check_action(value: &serde_json::Value) -> Result<(), ContractErro
     Ok(())
 }
 
-/// Decode only Flight's posts, refusing oversized input before parsing.
+/// The only safe way to read a post: size cap, shape walk, strict raw JSON decode,
+/// and validation. Non-Flight messages return `Ok(None)`.
 pub fn decode_post(body: &str) -> Result<Option<Post>, ContractError> {
     check(
         body.len() <= POST_BODY_MAX_BYTES,
@@ -140,19 +145,22 @@ pub fn decode_post(body: &str) -> Result<Option<Post>, ContractError> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return Ok(None);
     };
+    if value.is_object() {
+        decode::check_kind_keys(body)?;
+    }
     let Some(kind) = value.get("kind").and_then(serde_json::Value::as_str) else {
         return Ok(None);
     };
-    let post: Post = match kind {
-        "flight/request/1" => {
-            check_action(&value)?;
-            serde_json::from_str(body)?
-        }
-        "flight/claim/1" => serde_json::from_str(body)?,
-        "flight/result/1" => serde_json::from_str(body)?,
+    match kind {
+        "flight/request/1" | "flight/claim/1" | "flight/result/1" => {}
         kind if kind.starts_with("flight/") => return Err(ContractError("not a flight kind")),
         _ => return Ok(None),
-    };
+    }
+    decode::check_shape(&value)?;
+    if kind == "flight/request/1" {
+        check_action(&value)?;
+    }
+    let post: Post = serde_json::from_str(body)?;
     post.validate()?;
     Ok(Some(post))
 }

@@ -358,7 +358,7 @@ fn config_limit_ranges_and_deferred_checks() {
     let mut v = config();
     v["room"][0]["network"] = json!("a".repeat(64));
     v["flight"][0]["match"]["room"] = json!("another-room");
-    v["flight"][0]["allow"] = json!("../allow.json");
+    v["flight"][0]["allow"] = json!("allow.json");
     let cfg: Config = serde_json::from_value(v).unwrap();
     assert!(
         cfg.validate().is_ok(),

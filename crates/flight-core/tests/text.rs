@@ -2,7 +2,7 @@ use flight_core::contract::*;
 
 #[test]
 fn text_rules() {
-    assert!(is_plain_text("hello\n\té\u{200b}"));
+    assert!(is_plain_text("hello\n\té"));
     for c in ['\0', '\u{1}', '\r', '\u{7f}', '\u{85}', '\u{9f}'] {
         assert!(!is_plain_text(&format!("a{c}")));
     }
@@ -47,7 +47,7 @@ fn path_link_and_env_rules() {
         assert!(!is_relative_path(s));
     }
     assert!(is_absolute_path("/home/alex/run"));
-    assert!(is_absolute_path("/"));
+    assert!(!is_absolute_path("/"));
     for s in ["a", "/a/../b", "/./b", "/a\n"] {
         assert!(!is_absolute_path(s));
     }

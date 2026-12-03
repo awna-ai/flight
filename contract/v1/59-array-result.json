@@ -1,0 +1,12 @@
+{
+  "type": "result",
+  "valid": false,
+  "value": [
+    1,
+    "done",
+    "fine",
+    null
+  ],
+  "action": "ci.explain",
+  "error": "a malformed field"
+}

@@ -3,7 +3,7 @@ use super::limits::*;
 /// Whether text contains only plain text controls (newlines and tabs).
 pub fn is_plain_text(s: &str) -> bool {
     s.chars()
-        .all(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .all(|c| (!c.is_control() || matches!(c, '\n' | '\t')) && !is_invisible(c))
 }
 
 fn is_invisible(c: char) -> bool {
@@ -76,19 +76,21 @@ pub fn is_relative_path(s: &str) -> bool {
     (1..=PATH_MAX_BYTES).contains(&s.len())
         && !s.starts_with('/')
         && !s.contains('\\')
-        && s.chars().all(|c| !c.is_control())
-        && s.split('/').all(|c| !matches!(c, "" | "." | ".."))
+        && s.chars().all(|c| !c.is_control() && !is_invisible(c))
+        && s.split('/')
+            .all(|c| !matches!(c, "" | "." | "..") && !c.starts_with('-'))
 }
 /// Whether this is an absolute path without traversal components.
 pub fn is_absolute_path(s: &str) -> bool {
     s.starts_with('/')
         && s.len() <= 4096
-        && s.chars().all(|c| !c.is_control())
-        && s.split('/').all(|c| !matches!(c, "." | ".."))
+        && s.chars().all(|c| !c.is_control() && !is_invisible(c))
+        && s[1..].split('/').all(|c| !matches!(c, "" | "." | ".."))
 }
 /// Whether this is a bounded printable HTTPS link.
 pub fn is_link(s: &str) -> bool {
     s.starts_with("https://")
+        && s.len() > "https://".len()
         && s.len() <= LINK_MAX_BYTES
         && s.bytes().all(|c| (b'!'..=b'~').contains(&c))
 }

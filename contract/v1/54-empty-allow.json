@@ -1,0 +1,34 @@
+{
+  "type": "config",
+  "valid": false,
+  "value": {
+    "member": "alex",
+    "room": [
+      {
+        "id": "desk",
+        "network": null
+      }
+    ],
+    "flight": [
+      {
+        "name": "review",
+        "match": {
+          "action": "pr.review",
+          "room": "desk",
+          "from": [
+            {
+              "host": "laptop",
+              "name": "sam",
+              "fingerprint": null
+            }
+          ]
+        },
+        "command": [
+          "/home/alex/bin/my-review-command"
+        ],
+        "allow": ""
+      }
+    ]
+  },
+  "error": "not a relative path"
+}
