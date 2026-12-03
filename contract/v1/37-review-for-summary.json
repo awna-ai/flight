@@ -1,0 +1,28 @@
+{
+  "type": "result",
+  "valid": false,
+  "value": {
+    "version": 1,
+    "status": "done",
+    "summary": "Two issues, one blocking.",
+    "review": {
+      "body": "Please check the following lines.",
+      "comments": [
+        {
+          "path": "src/lib.rs",
+          "line": 12,
+          "side": "LEFT",
+          "body": "Keep the earlier check."
+        },
+        {
+          "path": "src/lib.rs",
+          "line": 15,
+          "side": "RIGHT",
+          "body": "Check the retry bound."
+        }
+      ]
+    }
+  },
+  "action": "pr.summarize",
+  "error": "an output for another action"
+}

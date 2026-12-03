@@ -1,0 +1,31 @@
+{
+  "type": "config",
+  "valid": false,
+  "value": {
+    "member": "alex",
+    "room": [
+      {
+        "id": "desk",
+        "network": null
+      }
+    ],
+    "flight": [
+      {
+        "name": "review",
+        "match": {
+          "action": "pr.review",
+          "room": "desk",
+          "from": [
+            {
+              "host": "laptop",
+              "name": "sam",
+              "fingerprint": null
+            }
+          ]
+        },
+        "command": []
+      }
+    ]
+  },
+  "error": "not a command"
+}

@@ -1,0 +1,10 @@
+{
+  "type": "claim_post",
+  "valid": false,
+  "value": {
+    "kind": "flight/claim/1",
+    "request": 7,
+    "extra": true
+  },
+  "error": "an unknown field"
+}

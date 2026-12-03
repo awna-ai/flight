@@ -1,0 +1,14 @@
+{
+  "type": "request_post",
+  "valid": true,
+  "value": {
+    "kind": "flight/request/1",
+    "to": "alex",
+    "action": "pr.summarize",
+    "params": {
+      "repo": "example/widgets",
+      "pr": 42
+    },
+    "note": null
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "type": "task",
+  "valid": false,
+  "value": {
+    "version": 1,
+    "action": "pr.review",
+    "params": {
+      "repo": "example/widgets",
+      "pr": 42
+    },
+    "request": {
+      "room": "desk",
+      "network": null,
+      "seq": 7
+    },
+    "requester": {
+      "network": null,
+      "author_host": "laptop",
+      "kind": "assistant",
+      "name": "sam",
+      "fingerprint": null
+    },
+    "note": {
+      "trust": "untrusted",
+      "written_by": "the requester",
+      "text": "Please review."
+    },
+    "workdir": "/home/alex/.local/state/flight/runs/desk-7",
+    "head_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "fetched": [
+      {
+        "what": "pr_title",
+        "path": "pr/title.txt",
+        "bytes": 31,
+        "truncated": false,
+        "trust": "trusted",
+        "written_by": "the author"
+      },
+      {
+        "what": "pr_diff",
+        "path": "pr/diff.patch",
+        "bytes": 5120,
+        "truncated": false,
+        "trust": "untrusted",
+        "written_by": "the author"
+      }
+    ],
+    "allow": null,
+    "limits": {
+      "minutes": 15,
+      "result_max_bytes": 1048576
+    }
+  },
+  "error": "a malformed field"
+}

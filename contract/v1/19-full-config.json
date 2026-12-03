@@ -1,0 +1,50 @@
+{
+  "type": "config",
+  "valid": true,
+  "value": {
+    "member": "alex",
+    "room": [
+      {
+        "id": "desk",
+        "network": null
+      },
+      {
+        "id": "team-room",
+        "network": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "flight": [
+      {
+        "name": "review",
+        "match": {
+          "action": "pr.review",
+          "room": "desk",
+          "from": [
+            {
+              "host": "laptop",
+              "name": "sam",
+              "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ]
+        },
+        "command": [
+          "/home/alex/bin/my-review-command"
+        ],
+        "repos": [
+          "example/widgets"
+        ],
+        "env": [
+          "EXAMPLE_API_KEY"
+        ],
+        "allow": "allow/review.json",
+        "post": "direct",
+        "limits": {
+          "minutes": 20,
+          "wait_minutes": 40,
+          "per_day": 12,
+          "queue": 6
+        }
+      }
+    ]
+  }
+}

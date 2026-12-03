@@ -1,0 +1,15 @@
+{
+  "type": "request_post",
+  "valid": false,
+  "value": {
+    "kind": "flight/request/1",
+    "to": "alex",
+    "action": "pr.review",
+    "params": {
+      "repo": "a/b/c",
+      "pr": 42
+    },
+    "note": "Please look at the retry logic."
+  },
+  "error": "not a repository"
+}

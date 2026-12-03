@@ -1,0 +1,15 @@
+{
+  "type": "request_post",
+  "valid": false,
+  "value": {
+    "kind": "flight/request/1",
+    "to": "alex",
+    "action": "pr.review",
+    "params": {
+      "repo": "example/widgets",
+      "pr": 0
+    },
+    "note": "Please look at the retry logic."
+  },
+  "error": "not a pull request number"
+}

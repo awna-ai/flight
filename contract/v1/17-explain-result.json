@@ -1,0 +1,11 @@
+{
+  "type": "result",
+  "valid": true,
+  "value": {
+    "version": 1,
+    "status": "done",
+    "summary": "A check failed.",
+    "review": null
+  },
+  "action": "ci.explain"
+}

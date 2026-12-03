@@ -1,0 +1,14 @@
+{
+  "type": "result_post",
+  "valid": false,
+  "value": {
+    "kind": "flight/result/1",
+    "request": 7,
+    "status": "taken",
+    "reason": null,
+    "summary": null,
+    "link": null,
+    "extra": true
+  },
+  "error": "an unknown field"
+}

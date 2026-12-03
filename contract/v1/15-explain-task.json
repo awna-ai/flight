@@ -1,0 +1,50 @@
+{
+  "type": "task",
+  "valid": true,
+  "value": {
+    "version": 1,
+    "action": "ci.explain",
+    "params": {
+      "repo": "example/widgets",
+      "pr": 42
+    },
+    "request": {
+      "room": "desk",
+      "network": null,
+      "seq": 7
+    },
+    "requester": {
+      "network": null,
+      "author_host": "laptop",
+      "kind": "assistant",
+      "name": "sam",
+      "fingerprint": null
+    },
+    "note": null,
+    "workdir": "/home/alex/.local/state/flight/runs/desk-7",
+    "head_commit": null,
+    "fetched": [
+      {
+        "what": "ci_log",
+        "path": "ci/one.log",
+        "bytes": 500,
+        "truncated": false,
+        "trust": "untrusted",
+        "written_by": "the author"
+      },
+      {
+        "what": "ci_log",
+        "path": "ci/two.log",
+        "bytes": 800,
+        "truncated": false,
+        "trust": "untrusted",
+        "written_by": "the author"
+      }
+    ],
+    "allow": null,
+    "limits": {
+      "minutes": 15,
+      "result_max_bytes": 1048576
+    }
+  }
+}

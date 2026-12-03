@@ -1,0 +1,13 @@
+{
+  "type": "result_post",
+  "valid": false,
+  "value": {
+    "kind": "flight/result/1",
+    "request": 7,
+    "status": "done",
+    "reason": "refused",
+    "summary": null,
+    "link": null
+  },
+  "error": "a reason without declined"
+}

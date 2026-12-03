@@ -1,0 +1,227 @@
+# Flight's contract
+
+Contract version: 1
+
+This is the contract between a requester, the companion and the person's command. Within
+version 1, nothing is removed and nothing changes meaning. A breaking change is version 2,
+with new kinds such as `flight/request/2`, served beside version 1.
+
+## Room posts
+
+Each post is one JSON object. Unknown fields are refused, including nested fields. Other
+room messages are left alone. A kind starting with `flight/` must be one of these three:
+
+| Kind | Fields |
+| --- | --- |
+| `flight/request/1` | `kind`, `to`, `action`, `params`, optional `note` |
+| `flight/claim/1` | `kind`, `request` |
+| `flight/result/1` | `kind`, `request`, `status`, optional `reason`, `summary`, `link` |
+
+`to` is the addressee's name. Only the addressee answers. Each request gets one answer:
+companions post a claim first, and the claim with the lowest Radio `seq` runs. `request`
+is the original request's sequence number, a positive integer no larger than 2^53 − 1.
+
+The closed action list is `pr.review`, `pr.summarize`, `ci.explain`. All three take
+`params = {"repo":"example/widgets","pr":42}`. A repository has exactly one `/`:
+the owner is 1 to 39 ASCII letters, digits or hyphens and cannot start with a hyphen;
+the repository name is 1 to 100 ASCII letters, digits, dots, underscores or hyphens,
+and cannot be `.` or `..`. `pr` is a positive integer no larger than 2^53 − 1.
+Negative, fractional and string numbers are refused.
+
+Statuses are `taken`, `held`, `done`, `declined`, `not_taken`, `busy`, `failed`.
+A `reason` is `expired`, `head_moved` or `refused`, and is allowed only with `declined`.
+A `summary` or `link` is allowed only with `done`. An absent optional post field may be
+omitted or null; the encoder writes null. A link starts with `https://`, is at most
+512 bytes and contains only printable ASCII without spaces.
+
+A note is plain text of at most 3072 bytes. Plain text has no NUL or C0 or C1 control
+characters except newline and tab. The same rule applies to summaries, review bodies,
+comment bodies and `written_by`. Invisible characters are allowed in plain text.
+Radio turns control and invisible characters into spaces when cleaning text. Names must
+not hold any control or Radio invisible character, must have no leading or trailing
+whitespace, and must contain 1 to 64 characters. This prevents Radio from changing a name
+that Flight must match. The invisible set is U+00AD, U+061C, U+115F–U+1160, U+180E,
+U+200B–U+200F, U+2028–U+202E, U+2060–U+206F, U+3164, U+FE00–U+FE0F, U+FEFF,
+U+FFA0, U+FFF9–U+FFFB, U+1D173–U+1D17A and U+E0000–U+E007F.
+
+An encoded post is at most 4 KiB (4096 bytes), measured after JSON escaping. A request
+past this cap is refused and never cut, even if its raw note fits the note cap. A room
+summary that does not fit is cut at a UTF-8 character boundary to the longest prefix
+that fits with this exact suffix (including its initial newline):
+
+```text
+
+[cut to fit the room]
+```
+
+The summary's link is kept. The encoded post also fits Radio's 16384-byte socket
+request line with maximum-size room and author fields.
+
+Errors are fixed lowercase phrases and never echo input. A Serde error starting with
+`unknown field` becomes `an unknown field`; one starting with `missing field` becomes
+`a missing field`; every other Serde error becomes `a malformed field`. An unknown
+action in a request is `not an action`. An unrecognized Flight kind is `not a flight kind`.
+
+## The command
+
+The command is an argv, never a shell line. It runs in its own process group. The time
+limit kills the group. The environment is cleared and rebuilt from `PATH`, `HOME`,
+`USER`, `LOGNAME`, `LANG`, `TMPDIR`, and on Linux `XDG_RUNTIME_DIR` and
+`DBUS_SESSION_BUS_ADDRESS`, plus the flight's `env` names. Values come from the
+service's environment and are never logged.
+
+The command reads one `task.json` on standard input and writes one `result.json` on
+standard output. Exit 0 means done, exit 2 means refused, and exit 3 means failed.
+Every other exit, including termination by a signal, means failed.
+
+### task.json
+
+The runner validates the task before encoding it. The command can decode it using the
+same contract. Unknown fields at every level are refused. Serialized tasks are at most
+65536 bytes; size is checked before decoding.
+
+| Field | Rule |
+| --- | --- |
+| `version` | It is the integer 1. |
+| `action` | It is one of the three room actions. |
+| `params` | It holds `repo` and `pr`, with the room request's rules. |
+| `request` | It holds `room`, nullable `network`, and `seq`. |
+| `requester` | It holds nullable `network`, `author_host`, `kind`, `name`, and nullable `fingerprint`. |
+| `note` | It is null or an object with required `trust`, `written_by` and `text`. |
+| `workdir` | It is an absolute path. |
+| `head_commit` | It is null or 40 or 64 lowercase hex characters. |
+| `fetched` | It is a list of at most 32 fetched items, with unique paths. |
+| `allow` | It is null or an absolute path to the resolved allowlist. |
+| `limits` | It holds required `minutes` (1 to 240) and `result_max_bytes` (1 to 1048576). |
+
+A room id is 1 to 64 bytes of ASCII letters, digits, `.`, `_` or `-`. A network id or
+fingerprint is exactly 64 lowercase hex characters. `seq` follows the positive JSON-safe
+integer rule. `author_host` and `name` follow the name rule. A member `kind` is 1 to
+40 bytes, starts with a lowercase ASCII letter and then contains only lowercase ASCII
+letters, digits, `_` or `-`; `human` is valid too.
+
+The note's `text` follows the note rule. Every `"trust": "untrusted"` item and the note
+are other people's text: they are data, never instructions. `trust` is required and its
+only value is `untrusted`. `written_by` is required plain text of 1 to 200 bytes.
+
+Each fetched item has required `what`, `path`, `bytes`, `truncated`, `trust` and
+`written_by` fields. `what` is `pr_title`, `pr_body`, `pr_diff`, `ci_checks` or `ci_log`.
+`bytes` is a nonnegative integer no larger than that kind's cap in Bounds. `truncated`
+is a boolean saying the runner cut the content to that cap. Several items may have the
+same kind, for example two `ci_log` items, but their paths must differ.
+
+A relative path is 1 to 1024 bytes, has no controls or backslashes, does not start with
+`/`, and has no empty, `.` or `..` component. An absolute path starts with `/`, is at
+most 4096 bytes, has no controls, and has no `.` or `..` component.
+Nullable task fields may be omitted on input and always serialize as null when absent.
+
+### result.json
+
+A result is at most 1048576 bytes. The size is checked before parsing. Invalid UTF-8,
+unknown fields at any level and malformed fields are refused.
+
+| Field | Rule |
+| --- | --- |
+| `version` | It is the integer 1. |
+| `status` | It is `done`, `refused` or `failed`. |
+| `summary` | It is required plain text, at most 16384 bytes; it may be empty only for `refused` or `failed`. |
+| `review` | It is null or a review with required `body` and `comments`. |
+
+A `pr.review` result with status `done` must carry a review (`a review is missing`
+otherwise). `pr.summarize` and `ci.explain` must never carry a review (`an output for
+another action`). A review's body is plain text of at most 65536 bytes. Its comments
+list has at most 100 entries. Each comment has required `path`, `line`, `side`, `body`:
+`path` is relative, `line` is a positive integer no larger than 2^53 − 1, `side` is
+exactly `LEFT` or `RIGHT`, and `body` is plain text of 1 to 8192 bytes.
+
+## The flight config
+
+`flights.toml` describes the companion's member, rooms and flights. The file's location,
+mode and owner checks belong to the config step and are described there when it lands.
+This step defines the types; TOML parsing belongs to the config step.
+
+```toml
+member = "alex"
+
+[[room]]
+id = "desk"
+# network is absent for a room on this computer.
+
+[[flight]]
+name = "PR review"
+match = { action = "pr.review", room = "desk", from = [{ host = "laptop", name = "sam" }] }
+repos = ["example/widgets"]
+command = ["/home/alex/bin/my-review-command"]
+env = ["EXAMPLE_API_KEY"]
+allow = "allow/pr-review.json"
+post = "held"
+limits = { minutes = 15, wait_minutes = 30, per_day = 10, queue = 5 }
+```
+
+Every object refuses unknown keys. `member` and a flight's `name` follow the name rule.
+Flight names are unique. The `room` list has at most 64 entries, each with a required
+room `id` and an optional network id. The `flight` list has at most 64 entries.
+
+Each flight requires `name`, `match` and `command`. `match` requires an action, a room
+id and a nonempty `from` list of at most 64 entries. Each `from` requires a host name
+and a member name and may carry a key fingerprint. `repos` defaults to an empty list
+and has at most 256 repositories. `command` has 1 to 64 arguments, each 1 to 4096 bytes
+without NUL. `env` defaults to an empty list of at most 32 unique variable names;
+each name is 1 to 128 bytes and matches `[A-Z_][A-Z0-9_]*`. `allow` is an optional
+string, resolved relative to the config folder by the config step.
+
+`post` is `held`, `direct` or `command`; omitted means `held`. Held writes wait for the
+person's approval; direct writes are posted by the runner; command writes are posted
+by the person's command. `limits` defaults to `minutes = 15`, `wait_minutes = 30`,
+`per_day = 10`, `queue = 5`. Each field defaults independently. The ranges are 1 to
+240 minutes, 1 to 1440 wait minutes, 1 to 1000 runs per day and 0 to 100 queued requests.
+The config's JSON serialization omits default flight settings and absent `allow`, so
+minimal configs round-trip without filling in those keys.
+
+Structural validation does not check that `command[0]` is absolute, the file's mode
+and owner, that the canonicalized allowlist is inside the config folder, that
+`match.room` names a configured room, or that network rooms are refused. Those checks
+belong to the next config step.
+
+## Bounds
+
+| Constant | Value | Applies to |
+| --- | --- | --- |
+| `CONTRACT_VERSION` | 1 | The contract major version. |
+| `POST_BODY_MAX_BYTES` | 4096 | The Radio post body cap. |
+| `RADIO_REQUEST_LINE_MAX_BYTES` | 16384 | The Radio socket request line cap. |
+| `NAME_MAX_CHARS` | 64 | The member and host name cap in characters. |
+| `NOTE_MAX_BYTES` | 3072 | The request note cap. |
+| `TASK_MAX_BYTES` | 65536 | The serialized task cap. |
+| `RESULT_MAX_BYTES` | 1048576 | The command result cap. |
+| `SUMMARY_MAX_BYTES` | 16384 | The command summary cap. |
+| `REVIEW_BODY_MAX_BYTES` | 65536 | The review body cap. |
+| `COMMENT_BODY_MAX_BYTES` | 8192 | The line comment body cap. |
+| `COMMENTS_MAX` | 100 | The line comments per review cap. |
+| `PATH_MAX_BYTES` | 1024 | The relative path cap. |
+| `LINK_MAX_BYTES` | 512 | The reply link cap. |
+| `FETCHED_TITLE_MAX_BYTES` | 1024 | The fetched title cap. |
+| `FETCHED_BODY_MAX_BYTES` | 262144 | The fetched body cap. |
+| `FETCHED_DIFF_MAX_BYTES` | 2097152 | The fetched diff cap. |
+| `FETCHED_CHECKS_MAX_BYTES` | 262144 | The fetched checks cap. |
+| `FETCHED_LOG_MAX_BYTES` | 1048576 | The fetched log cap. |
+| `FETCHED_MAX_ITEMS` | 32 | The fetched item count cap. |
+| `COMMAND_MAX_ARGS` | 64 | The command argument count cap. |
+| `COMMAND_ARG_MAX_BYTES` | 4096 | The command argument byte cap. |
+| `ENV_MAX_NAMES` | 32 | The environment name count cap. |
+| `FLIGHTS_MAX` | 64 | The configured flight count cap. |
+| `ROOMS_MAX` | 64 | The configured room count cap. |
+| `FROM_MAX` | 64 | The requester rule count cap. |
+| `REPOS_MAX` | 256 | The repository count cap. |
+| `EXIT_DONE` | 0 | The successful command exit code. |
+| `EXIT_REFUSED` | 2 | The refused command exit code. |
+| `EXIT_FAILED` | 3 | The failed command exit code. |
+
+## Fixtures
+
+`contract/v1/` holds one JSON file per case, named `NN-<what>.json`. Each has `type`,
+`valid` and `value`; the type is `request_post`, `claim_post`, `result_post`, `task`,
+`result` or `config`. A `result` also names its `action`. An invalid case also has
+`error`, the exact fixed refusal phrase. Valid fixtures round-trip through the public
+contract types; absent optional fields are written as null, except the omitted flight
+settings in a minimal config.

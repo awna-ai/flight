@@ -1,0 +1,16 @@
+{
+  "type": "request_post",
+  "valid": false,
+  "value": {
+    "kind": "flight/request/1",
+    "to": "alex",
+    "action": "pr.review",
+    "params": {
+      "repo": "example/widgets",
+      "pr": 42,
+      "extra": true
+    },
+    "note": "Please look at the retry logic."
+  },
+  "error": "an unknown field"
+}

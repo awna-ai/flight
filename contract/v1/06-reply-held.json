@@ -1,0 +1,12 @@
+{
+  "type": "result_post",
+  "valid": true,
+  "value": {
+    "kind": "flight/result/1",
+    "request": 7,
+    "status": "held",
+    "reason": null,
+    "summary": null,
+    "link": null
+  }
+}

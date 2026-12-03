@@ -1,0 +1,12 @@
+{
+  "type": "result",
+  "valid": false,
+  "value": {
+    "version": 1,
+    "status": "done",
+    "summary": "Two issues, one blocking.",
+    "review": null
+  },
+  "action": "pr.review",
+  "error": "a review is missing"
+}

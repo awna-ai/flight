@@ -1,0 +1,8 @@
+{
+  "type": "claim_post",
+  "valid": true,
+  "value": {
+    "kind": "flight/claim/1",
+    "request": 7
+  }
+}
