@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+cleanup() {
+    rm -rf "${tmp:-}"
+}
+tmp=
+trap cleanup EXIT
+
+usage() {
+    echo 'usage: scripts/ci-local.sh [--list]' >&2
+    exit 2
+}
+listing=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --list) listing=1; shift ;;
+        *) usage ;;
+    esac
+done
+
+# Exit 75 means this host cannot run the gate, so a remote gate moves on to a Mac.
+# --list runs nothing, so it lists as before.
+if [ "$listing" -eq 0 ]; then
+    host=$(uname -s)
+    if [ "$host" != Darwin ]; then
+        reason=''
+        if [ "${FLIGHT_STRICT:-}" = 1 ]; then
+            for tool in shellcheck gitleaks cargo; do
+                if ! command -v "$tool" > /dev/null 2>&1; then
+                    reason="$tool is missing (FLIGHT_STRICT=1)"
+                    break
+                fi
+            done
+            if [ -z "$reason" ]; then
+                # This is the path term-check.sh reads.
+                terms=${FLIGHT_TERMS_FILE:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/flight-dev/terms.txt}
+                if [ ! -f "$terms" ] || [ ! -r "$terms" ]; then
+                    reason="no term list at $terms (FLIGHT_STRICT=1)"
+                fi
+            fi
+        fi
+        if [ -n "$reason" ]; then
+            printf 'ci-local: this %s host cannot run the gate: %s; exit 75, so a Mac runs it\n' \
+                "$host" "$reason" >&2
+            exit 75
+        fi
+    fi
+fi
+
+skipped=0
+missing() {
+    if [ "${FLIGHT_STRICT:-}" = 1 ]; then
+        printf 'ci-local: %s is missing (FLIGHT_STRICT=1)\n' "$1" >&2
+        exit 1
+    fi
+    printf 'ci-local: %s is missing, skipping %s\n' "$1" "$2"
+    skipped=$((skipped + 1))
+}
+# Print a step, then run it unless --list asked only for the steps.
+run() {
+    printf '%s\n' "$*"
+    if [ "$listing" -eq 0 ]; then
+        "$@"
+    fi
+}
+if command -v shellcheck > /dev/null 2>&1; then
+    echo 'shellcheck scripts/*.sh tests/*.sh'
+    if [ "$listing" -eq 0 ]; then
+        shellcheck scripts/*.sh tests/*.sh
+    fi
+else
+    missing shellcheck 'the shell checks'
+fi
+
+run bash tests/term_check_test.sh
+if [ "${FLIGHT_CI_NESTED:-}" != 1 ]; then
+    run bash tests/ci_local_test.sh
+fi
+echo 'bash scripts/term-check.sh'
+if [ "$listing" -eq 0 ]; then
+    term_status=0
+    term_output=$(bash scripts/term-check.sh) || term_status=$?
+    printf '%s\n' "$term_output"
+    if [ "$term_status" -ne 0 ]; then
+        exit "$term_status"
+    fi
+    if [[ "$term_output" == *", skipped" ]]; then
+        skipped=$((skipped + 1))
+    fi
+fi
+
+if command -v gitleaks > /dev/null 2>&1; then
+    if git rev-parse --verify -q HEAD > /dev/null; then
+        run gitleaks git --redact --no-banner .
+        echo "{ git log --all --format=%B; git for-each-ref refs/tags --format='%(contents)'; } | gitleaks stdin --redact --no-banner"
+        if [ "$listing" -eq 0 ]; then
+            { git log --all --format=%B; git for-each-ref refs/tags --format='%(contents)'; } | gitleaks stdin --redact --no-banner
+        fi
+    fi
+    echo 'gitleaks dir --redact --no-banner <tmp>'
+    if [ "$listing" -eq 0 ]; then
+        tmp=$(mktemp -d)
+        mkdir "$tmp/tree"
+        git ls-files -z --cached --others --exclude-standard > "$tmp/paths"
+        while IFS= read -r -d '' path; do
+            if [ -f "$path" ]; then
+                printf '%s\0' "$path"
+            fi
+        done < "$tmp/paths" | tar --null -T - -cf - | tar -xf - -C "$tmp/tree"
+        gitleaks dir --redact --no-banner "$tmp/tree"
+    fi
+else
+    missing gitleaks 'the secret scan'
+fi
+
+if command -v cargo > /dev/null 2>&1; then
+    if [ -f Cargo.toml ]; then
+        run cargo fmt --all --check
+        run cargo clippy --all-targets --locked -- -D warnings
+        run cargo test --locked
+    else
+        echo 'ci-local: no Cargo.toml yet, skipping the Rust checks'
+        skipped=$((skipped + 1))
+    fi
+else
+    missing cargo 'the Rust checks'
+fi
+
+if [ "$listing" -eq 1 ]; then
+    exit 0
+fi
+if [ "$skipped" -eq 0 ]; then
+    echo 'ci-local: all passed'
+else
+    printf 'ci-local: all passed, %s skipped\n' "$skipped"
+fi
