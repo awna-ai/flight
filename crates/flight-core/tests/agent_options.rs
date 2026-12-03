@@ -18,6 +18,8 @@ fn every_unknown_or_invalid_option_is_refused() {
         vec!["--unknown".into()],
         vec!["--model".into()],
         vec!["--model".into(), "".into()],
+        vec!["--model".into(), "--dangerously-skip-permissions".into()],
+        vec!["--model".into(), "-x".into()],
         vec!["--model".into(), "a".repeat(101).into()],
         vec!["--model".into(), "model/name".into()],
         vec!["--model".into(), "é".into()],

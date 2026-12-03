@@ -12,6 +12,7 @@ pub fn parse_model(args: &[OsString]) -> Result<Option<String>, AgentError> {
     }
     let model = args[1].to_str().ok_or(unknown)?;
     if !(1..=100).contains(&model.len())
+        || !model.as_bytes()[0].is_ascii_alphanumeric()
         || !model
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-:[]".contains(&c))
