@@ -9,10 +9,11 @@ The repo has no hosted CI. A change lands on `main` only after `bash scripts/ci-
 lands it: shellcheck, the term check, gitleaks, and, once the Cargo workspace exists, `cargo fmt --check`, and
 `cargo clippy` with warnings denied and `cargo test`, both locked. On a Mac, a tool missing on that machine is skipped
 with a note, unless `FLIGHT_STRICT=1`, which makes a missing tool a failure; lands pass `FLIGHT_STRICT=1`. A host that
-isn't a Mac never runs the gate without its tools: it exits 75, so the gate moves to a Mac. The repo is public and names no private term: a list kept
-outside the repo (`$FLIGHT_TERMS_FILE`, by default `~/.config/flight-dev/terms.txt`) is checked against the tree, every
-path, every ref and the whole history, and `scripts/term-check.sh --message <file>` checks a commit message before
-the commit.
+isn't a Mac never runs the gate without its tools and a term list: it exits 75, so the gate moves to a Mac. The
+repo is public and names no private term: a list kept outside the repo (`$FLIGHT_TERMS_FILE`, by default
+`~/.config/flight-dev/terms.txt`) is checked against the tree, every path, every ref and the whole history, and
+`scripts/term-check.sh --message <file>` checks a commit message before the commit. The secret scan uses gitleaks'
+built-in rules only, and the gate refuses any gitleaks config or ignore file in the tree or the history.
 
 ## 2026-12-03: D7. `approve` needs no confirmation the command can't give
 

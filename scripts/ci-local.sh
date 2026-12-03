@@ -20,6 +20,28 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+if [ "$listing" -eq 0 ]; then
+    tmp=$(mktemp -d)
+    git ls-files -z --cached --others --exclude-standard > "$tmp/paths"
+    while IFS= read -r -d '' path; do
+        case "${path##*/}" in
+            .gitleaksignore | .gitleaks.toml)
+                echo 'ci-local: the working tree holds a gitleaks control file; this repo uses none' >&2
+                exit 1
+                ;;
+        esac
+    done < "$tmp/paths"
+    git rev-list --all --objects > "$tmp/history-paths"
+    while IFS=' ' read -r _object path; do
+        case "${path##*/}" in
+            .gitleaksignore | .gitleaks.toml)
+                echo 'ci-local: the history holds a gitleaks control file; this repo uses none' >&2
+                exit 1
+                ;;
+        esac
+    done < "$tmp/history-paths"
+fi
+
 # Exit 75 means this host cannot run the gate, so a remote gate moves on to a Mac.
 # --list runs nothing, so it lists as before.
 if [ "$listing" -eq 0 ]; then
@@ -37,6 +59,9 @@ if [ "$listing" -eq 0 ]; then
             terms=${FLIGHT_TERMS_FILE:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/flight-dev/terms.txt}
             if [ ! -f "$terms" ] || [ ! -r "$terms" ]; then
                 reason="no term list at $terms"
+            elif [ -z "$(sed -e 's/\r$//' -e 's/[[:space:]]*$//' \
+                -e '/^[[:space:]]*#/d' -e '/^$/d' "$terms")" ]; then
+                reason="the term list at $terms is empty"
             fi
         fi
         if [ -n "$reason" ]; then
@@ -63,6 +88,8 @@ run() {
         "$@"
     fi
 }
+echo 'refuse .gitleaksignore and .gitleaks.toml in the tree and the history'
+
 if command -v shellcheck > /dev/null 2>&1; then
     echo 'shellcheck --norc scripts/*.sh tests/*.sh'
     if [ "$listing" -eq 0 ]; then
@@ -94,7 +121,6 @@ fi
 
 if command -v gitleaks > /dev/null 2>&1; then
     if [ "$listing" -eq 0 ]; then
-        tmp=$(mktemp -d)
         printf '[extend]\nuseDefault = true\n' > "$tmp/gitleaks.toml"
         mkdir "$tmp/noignore"
     fi
@@ -102,20 +128,20 @@ if command -v gitleaks > /dev/null 2>&1; then
         --gitleaks-ignore-path "${tmp:-<tmp>}/noignore" --ignore-gitleaks-allow)
     if [ "$listing" -eq 1 ] || [ -n "$(git rev-list -n 1 --all)" ]; then
         run gitleaks git --redact --no-banner "${leak_flags[@]}" .
-        echo "{ git log --all --format=%B; git for-each-ref refs/tags --format='%(contents)'; } | gitleaks stdin --redact --no-banner"
+        echo "{ git log --all --format=%B; git for-each-ref refs/tags --format='%(contents)'; } | gitleaks stdin --redact --no-banner --config <tmp>/gitleaks.toml --gitleaks-ignore-path <tmp>/noignore --ignore-gitleaks-allow"
         if [ "$listing" -eq 0 ]; then
-            { git log --all --format=%B; git for-each-ref refs/tags --format='%(contents)'; } | gitleaks stdin --redact --no-banner "${leak_flags[@]}"
+            { git log --all --format=%B; git for-each-ref refs/tags --format='%(contents)'; } | (cd "$tmp/noignore" && gitleaks stdin --redact --no-banner "${leak_flags[@]}")
         fi
-        echo 'git rev-list --all --objects | git cat-file --batch | gitleaks stdin --redact --no-banner'
+        echo 'git rev-list --all --objects | git cat-file --batch | gitleaks stdin --redact --no-banner --config <tmp>/gitleaks.toml --gitleaks-ignore-path <tmp>/noignore --ignore-gitleaks-allow'
         if [ "$listing" -eq 0 ]; then
             git rev-list --all --objects --no-object-names \
                 | git cat-file --batch-check='%(objecttype) %(objectname)' \
                 | awk '$1 == "blob" { print $2 }' \
                 | git cat-file --batch='' \
-                | gitleaks stdin --redact --no-banner "${leak_flags[@]}"
+                | (cd "$tmp/noignore" && gitleaks stdin --redact --no-banner "${leak_flags[@]}")
         fi
     fi
-    echo 'gitleaks dir --redact --no-banner <tmp>'
+    echo 'gitleaks dir --redact --no-banner --config <tmp>/gitleaks.toml --gitleaks-ignore-path <tmp>/noignore --ignore-gitleaks-allow <tmp>'
     if [ "$listing" -eq 0 ]; then
         mkdir "$tmp/tree"
         git ls-files -z --cached --others --exclude-standard > "$tmp/paths"

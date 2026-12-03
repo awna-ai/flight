@@ -103,6 +103,8 @@ if command -v gitleaks > /dev/null 2>&1; then
                 esac
                 git add .
                 git commit -qm 'add text'
+                git rm -q notes.txt
+                git commit -qm 'remove text'
                 ;;
             merge)
                 printf 'base\n' > notes.txt
@@ -144,12 +146,74 @@ if command -v gitleaks > /dev/null 2>&1; then
             fail "secret $name: output exposed the token"
         fi
         # Distinguish a secret finding from an unrelated earlier gate failure.
-        grep -E -q 'leaks found: [1-9]' "$tmp/output" || fail "secret $name: no secret finding"
+        case "$name" in
+            config | ignore)
+                grep -F -q 'holds a gitleaks control file' "$tmp/output" || fail "secret $name: no refusal"
+                ;;
+            *) grep -E -q 'leaks found: [1-9]' "$tmp/output" || fail "secret $name: no secret finding" ;;
+        esac
         printf 'ci_local_test: checked secret %s\n' "$name"
     done
+    # Capture real findings before introducing a control file.
+    new_secret_case fingerprints
+    printf '%s\n' "$token" > notes.txt
+    git add notes.txt
+    git commit -qm 'add text'
+    git rm -q notes.txt
+    git commit -qm 'remove text'
+    expect 'fingerprints baseline' rejected bash scripts/ci-local.sh
+    mkdir "$tmp/outside"
+    status=0
+    gitleaks git --redact --no-banner --config "$tmp/default.toml" \
+        --gitleaks-ignore-path "$tmp/noignore" --ignore-gitleaks-allow \
+        --report-format json --report-path "$tmp/findings.json" . \
+        > "$tmp/report-output" 2>&1 || status=$?
+    [ "$status" -eq 1 ] || fail 'fingerprints: expected a finding'
+    sed -n 's/^[[:space:]]*"Fingerprint": "\([^"]*\)".*/\1/p' \
+        "$tmp/findings.json" > "$tmp/outside/.gitleaksignore"
+    [ -s "$tmp/outside/.gitleaksignore" ] || fail 'fingerprints: no fingerprints captured'
+    expect 'outside fingerprints' rejected bash scripts/ci-local.sh
+    cp "$tmp/outside/.gitleaksignore" .gitleaksignore
+    git add .gitleaksignore
+    git commit -qm 'add control file'
+    expect 'committed fingerprints' rejected bash scripts/ci-local.sh
+    grep -F -x -q 'ci-local: the working tree holds a gitleaks control file; this repo uses none' \
+        "$tmp/output" || fail 'committed fingerprints: no refusal'
+    if grep -F -q 'gitleaks git --redact' "$tmp/output"; then
+        fail 'committed fingerprints: scan ran before refusal'
+    fi
+    if grep -F -q -- "$token" "$tmp/output"; then
+        fail 'committed fingerprints: output exposed the token'
+    fi
+    echo 'ci_local_test: checked real fingerprints'
 else
     echo 'ci_local_test: secret-scan cases skipped (gitleaks is missing)'
 fi
+
+# Control files are refused even without a secret or a scanner.
+for name in committed removed untracked nested; do
+    new_secret_case "control-$name"
+    control=.gitleaksignore
+    case "$name" in
+        untracked) control=.gitleaks.toml ;;
+        nested) mkdir docs; control=docs/.gitleaksignore ;;
+    esac
+    printf 'control\n' > "$control"
+    where='the working tree'
+    if [ "$name" != untracked ]; then
+        git add "$control"
+        git commit -qm 'add control file'
+        if [ "$name" = removed ]; then
+            git rm -q "$control"
+            git commit -qm 'remove control file'
+            where='the history'
+        fi
+    fi
+    expect "control $name" rejected bash scripts/ci-local.sh
+    grep -F -x -q "ci-local: $where holds a gitleaks control file; this repo uses none" \
+        "$tmp/output" || fail "control $name: no refusal"
+    echo "ci_local_test: checked control $name"
+done
 
 # Host fixtures isolate prerequisite checks from the checker tests themselves.
 repo="$tmp/host"
@@ -212,6 +276,11 @@ done
 only
 FLIGHT_TERMS_FILE="$tmp/absent" STUB_UNAME=Linux gate
 cannot_run 'no term list'
+printf '  # comment\r\n \t\r\n' > "$tmp/empty-terms"
+FLIGHT_TERMS_FILE="$tmp/empty-terms" STUB_UNAME=Linux gate
+cannot_run 'is empty'
+grep -F -q "the term list at $tmp/empty-terms is empty" "$tmp/err" || fail 'empty list: no path'
+echo 'ci_local_test: checked empty term list'
 STUB_UNAME=Linux gate
 [ "$status" -eq 0 ] || fail "Linux complete: expected exit 0, got $status"
 [ -s "$tmp/calls" ] || fail 'Linux complete: no stand-in ran'
