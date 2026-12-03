@@ -18,7 +18,8 @@ use std::{
     path::Path,
 };
 
-/// The read-only sandbox stops writes and network access. User config (including
+/// Web search is disabled; the read-only sandbox stops writes and the shell's
+/// network. User config (including
 /// MCP, profiles, plugins and hook trust) and exec rules are ignored; overrides
 /// still apply. Ephemeral mode keeps no session. Project docs and skill discovery
 /// are disabled, as are features that load user setup or reach outside the run.
@@ -40,6 +41,8 @@ pub fn codex_args(workdir: &Path, last_message: &Path, model: Option<&str>) -> V
         "skills.include_instructions=false",
         "-c",
         "skills.bundled.enabled=false",
+        "-c",
+        "web_search=\"disabled\"",
         "--enable",
         "skip_host_skill_discovery",
         "--disable",
@@ -54,6 +57,28 @@ pub fn codex_args(workdir: &Path, last_message: &Path, model: Option<&str>) -> V
         "shell_snapshot",
         "--disable",
         "skill_mcp_dependency_install",
+        "--disable",
+        "browser_use",
+        "--disable",
+        "browser_use_external",
+        "--disable",
+        "browser_use_full_cdp_access",
+        "--disable",
+        "computer_use",
+        "--disable",
+        "in_app_browser",
+        "--disable",
+        "image_generation",
+        "--disable",
+        "multi_agent",
+        "--disable",
+        "remote_plugin",
+        "--disable",
+        "plugin_sharing",
+        "--disable",
+        "tool_suggest",
+        "--disable",
+        "skill_search",
         "--color",
         "never",
         "-C",

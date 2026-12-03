@@ -11,7 +11,8 @@ rules and never names the skill tool. Untrusted text is cleaned of controls and 
 with a random 128-bit code checked absent from the text, ignoring ASCII case.
 
 The read-only sandbox command takes no allowlist. Neither command keeps its own timer: the runner's process-group
-kill limits the command and its agent together.
+kill limits the command and its agent together. The read-only sandbox command turns off web search and every
+feature that reaches outside the folder, and both commands discard the agent's stderr.
 
 ## 2026-12-03: D11. The run is one process group, bounded, recorded before it starts
 

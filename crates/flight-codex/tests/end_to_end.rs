@@ -4,7 +4,7 @@ use std::fs;
 use support::*;
 const BINARY: &str = env!("CARGO_BIN_EXE_flight-codex");
 fn fake(bin: &Folder, recorded: &Folder, tail: &str) {
-    bin.file("codex", format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}/argv'\n/bin/cat > '{}/stdin'\nlast=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = '-o' ]; then shift; last=$1; fi\n  shift\ndone\nprintf '%s\\n' \"$last\" > '{}/last-path'\n{}\n", recorded.0.display(), recorded.0.display(),recorded.0.display(),tail),0o700);
+    bin.file("codex", format!("#!/bin/sh\nprintf '%s\\n' 'planted-agent-stderr' >&2\nprintf '%s\\n' \"$@\" > '{}/argv'\n/bin/cat > '{}/stdin'\nlast=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = '-o' ]; then shift; last=$1; fi\n  shift\ndone\nprintf '%s\\n' \"$last\" > '{}/last-path'\n{}\n", recorded.0.display(), recorded.0.display(),recorded.0.display(),tail),0o700);
 }
 fn assert_cleaned(recorded: &Folder, work: &Folder, bin: &Folder) {
     let last = fs::read_to_string(recorded.0.join("last-path")).unwrap();

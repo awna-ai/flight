@@ -148,3 +148,35 @@ fn schema_must_be_a_string_when_present() {
         "the allowlist is not valid JSON",
     );
 }
+
+#[test]
+fn default_tool_is_refused_in_every_list() {
+    for list in ["allow", "deny", "ask"] {
+        for name in ["default", "Default", "default(./**)", "Default(./**)"] {
+            refusal(
+                serde_json::to_vec(&serde_json::json!({"permissions":{list:[name]}})).unwrap(),
+                "the allowlist holds an invalid rule",
+            );
+        }
+    }
+}
+refused!(
+    api_key_helper,
+    r#"{"permissions":{},"apiKeyHelper":"helper"}"#,
+    "the allowlist holds more than permission rules"
+);
+refused!(
+    environment_key,
+    r#"{"permissions":{},"env":{}}"#,
+    "the allowlist holds more than permission rules"
+);
+refused!(
+    mcp_servers,
+    r#"{"permissions":{},"mcpServers":{}}"#,
+    "the allowlist holds more than permission rules"
+);
+refused!(
+    permission_additional_directories,
+    r#"{"permissions":{"additionalDirectories":[]}}"#,
+    "the allowlist holds more than permission rules"
+);

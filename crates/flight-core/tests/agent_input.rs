@@ -120,3 +120,59 @@ fn output_file_is_regular_nonempty_bounded_and_not_symlinked() {
     symlink("elsewhere", &p).unwrap();
     assert_eq!(read_output(&p).unwrap_err().phrase, "the agent run failed");
 }
+
+#[test]
+fn fetched_instruction_names_are_rejected_before_opening() {
+    let f = Folder::new();
+    let mut t = fetched_task(&f);
+    for name in [
+        "CLAUDE.md",
+        "CLAUDE.local.md",
+        "AGENTS.md",
+        "AGENTS.override.md",
+    ] {
+        for name in [
+            name.to_owned(),
+            name.to_ascii_lowercase(),
+            name.to_ascii_uppercase(),
+        ] {
+            for path in [name.clone(), format!("nested/{name}")] {
+                t.fetched[0].path = path;
+                let error = read_untrusted(&t).unwrap_err();
+                assert_eq!(error.outcome, Outcome::Failed);
+                assert_eq!(error.phrase, "a fetched file has a reserved name");
+            }
+        }
+    }
+    for name in [".claude", ".codex", ".agents"] {
+        for name in [name.to_owned(), name.to_ascii_uppercase()] {
+            for path in [
+                name.clone(),
+                format!("{name}/text.txt"),
+                format!("nested/{name}/text.txt"),
+            ] {
+                t.fetched[0].path = path;
+                let error = read_untrusted(&t).unwrap_err();
+                assert_eq!(error.outcome, Outcome::Failed);
+                assert_eq!(error.phrase, "a fetched file has a reserved name");
+            }
+        }
+    }
+}
+
+#[test]
+fn fetched_similar_names_are_allowed() {
+    let f = Folder::new();
+    let mut t = fetched_task(&f);
+    for path in [
+        "CLAUDE.md.txt",
+        "AGENTS.override.md.txt",
+        ".claude-notes",
+        ".codex-notes",
+        ".agents-notes",
+    ] {
+        t.fetched[0].path = path.into();
+        fs::write(f.0.join(path), "ok").unwrap();
+        assert_eq!(read_untrusted(&t).unwrap().last().unwrap().text, "ok");
+    }
+}

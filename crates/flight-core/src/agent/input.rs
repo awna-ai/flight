@@ -62,6 +62,25 @@ pub fn read_untrusted(task: &Task) -> Result<Vec<UntrustedText>, AgentError> {
         });
     }
     for item in &task.fetched {
+        let path = Path::new(&item.path);
+        let reserved_file = path.file_name().is_some_and(|name| {
+            [
+                "CLAUDE.md",
+                "CLAUDE.local.md",
+                "AGENTS.md",
+                "AGENTS.override.md",
+            ]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        });
+        let reserved_component = path.components().any(|component| {
+            [".claude", ".codex", ".agents"]
+                .iter()
+                .any(|reserved| component.as_os_str().eq_ignore_ascii_case(reserved))
+        });
+        if reserved_file || reserved_component {
+            return Err(AgentError::failed("a fetched file has a reserved name"));
+        }
         let bytes = read_regular(
             &Path::new(&task.workdir).join(&item.path),
             item.what.max_bytes(),

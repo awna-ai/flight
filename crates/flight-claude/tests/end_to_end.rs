@@ -5,7 +5,7 @@ use support::*;
 const BINARY: &str = env!("CARGO_BIN_EXE_flight-claude");
 const SUCCESS: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"{\"body\":\"ok\",\"comments\":[]}"}"#;
 fn fake(bin: &Folder, recorded: &Folder, reply: &str, exit: i32) {
-    bin.file("claude", format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}/argv'\n/bin/cat > '{}/stdin'\nprintf '%s\\n' '{}'\nexit {}\n", recorded.0.display(), recorded.0.display(), reply, exit),0o700);
+    bin.file("claude", format!("#!/bin/sh\nprintf '%s\\n' 'planted-agent-stderr' >&2\nprintf '%s\\n' \"$@\" > '{}/argv'\n/bin/cat > '{}/stdin'\nprintf '%s\\n' '{}'\nexit {}\n", recorded.0.display(), recorded.0.display(), reply, exit),0o700);
 }
 #[test]
 fn planted_text_stays_in_fenced_stdin_and_environment_stays_out_of_argv() {
@@ -34,6 +34,7 @@ fn planted_text_stays_in_fenced_stdin_and_environment_stays_out_of_argv() {
         assert!(argv.contains("--restricted\n"));
         if let Some(path) = task.allow {
             assert!(!argv.contains(&path));
+            assert!(argv.contains("--tools\nRead\n"));
             assert!(argv.contains(
                 "--settings\n{\"permissions\":{\"allow\":[\"Read\"],\"deny\":[],\"ask\":[]}}\n"
             ));

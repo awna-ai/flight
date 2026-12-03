@@ -14,7 +14,8 @@ pub struct AgentRun {
     pub stdout: Vec<u8>,
 }
 
-/// Inherit the command's environment and process group unchanged. There is no
+/// Inherit the command's environment and process group unchanged.
+/// The agent's stderr is discarded: it may hold what the agent read. There is no
 /// separate timer: the runner's time limit kills the whole group, including this child.
 pub fn run_agent(
     program: &OsStr,
@@ -28,7 +29,7 @@ pub fn run_agent(
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|error| {
             AgentError::failed(if error.kind() == std::io::ErrorKind::NotFound {

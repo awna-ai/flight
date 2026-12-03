@@ -76,3 +76,20 @@ fn child_uses_working_folder() {
         fs::canonicalize(&f.0).unwrap().to_str().unwrap()
     );
 }
+
+#[test]
+fn child_stderr_is_discarded() {
+    let f = Folder::new();
+    let run = run_agent(
+        OsStr::new("/bin/sh"),
+        &[
+            "-c".into(),
+            "printf '%s\n' 'planted-agent-stderr' >&2; [ /dev/null -ef /dev/stderr ]".into(),
+        ],
+        &f.0,
+        b"",
+    )
+    .unwrap();
+    assert!(run.status.success(), "the agent's stderr must be /dev/null");
+    assert!(run.stdout.is_empty());
+}

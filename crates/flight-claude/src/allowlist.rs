@@ -51,7 +51,8 @@ fn tool_name(rule: &str) -> Result<&str, AgentError> {
     if name.eq_ignore_ascii_case("Skill") {
         return Err(AgentError::refused("the allowlist names the skill tool"));
     }
-    if !(1..=64).contains(&name.len())
+    if name.eq_ignore_ascii_case("default")
+        || !(1..=64).contains(&name.len())
         || !name.as_bytes()[0].is_ascii_alphabetic()
         || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
     {

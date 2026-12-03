@@ -33,7 +33,7 @@ Without an allowlist, it grants no tools.
 ```
 
 `flight-codex` runs Codex (`codex`) in its read-only sandbox, without user config, exec rules, project instructions,
-skills, hooks, apps, plugins, memories or session persistence. It takes no allowlist. Its sandbox stops writes but
+skills, hooks, apps, plugins, memories, web search or session persistence. It takes no allowlist. Its sandbox stops writes but
 not reads, so keep its results held. Codex still loads `$CODEX_HOME/AGENTS.md`; to keep that file out, list
 `CODEX_HOME` in the flight's `env` and point it at a separate agent home you prepare yourself with its sign-in.
 
