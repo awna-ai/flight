@@ -8,13 +8,14 @@ each one leads to.
 TOML passes through `toml` 0.9.12, pinned exactly, then JSON so it reaches the contract's one decoder. The config
 and allowlist must be regular files, the person's and without group or other bits (0600 or stricter), without special
 mode bits, never opened through a final symlink. Checks use the opened handle. The canonical allowlist stays inside
-the config folder. The folder must be the person's and not writable by others. Network rooms are refused at load
+the config folder. The folder must be the person's and not writable by group or others. Network rooms are refused at load
 and ignored at match. Floats and datetimes are refused because TOML's `nan` and `inf` would
 otherwise become JSON `null` and read as an absent optional field; every folder down to an allowlist is checked.
 
 A request for someone else, from an unconfigured room or from a network room gets no answer. Every other miss gets
 at most one `not taken` a minute per requester, with bounded memory. Empty `repos` matches nothing. A `from` rule
-with a key fingerprint matches nothing until keys are checked. Property tests use a seeded generator rather than
+with a key fingerprint matches only a request that carries the same checked fingerprint, and the companion
+passes none until keys are checked. Property tests use a seeded generator rather than
 another dependency.
 
 ## 2026-12-03: D9. The contract is typed once, in `flight-core`, and refuses what it doesn't know
