@@ -115,8 +115,12 @@ Flight holds no secret. The table names what it touches.
 - gitleaks reads its own config and ignore files from the folder it scans, and honours allow comments. The gate passes
   its own config, ignores allow comments, and refuses a file named `.gitleaks.toml` or `.gitleaksignore` in any
   letter case: one in the repo's root folder (git-ignored or not), one anywhere git lists in the working tree, or one
-  at any path the history names. Even with such a file in place, the scan of every reachable blob runs from an empty
-  folder, so it still sees a secret in the history.
+  at any path the history names. Before gitleaks scans, the gate also asks the filesystem whether either name exists
+  at the repo root and in the copied working tree, so a name the filesystem folds to a control name, such as one
+  spelled with a non-ASCII letter, is caught. Wherever the name checks look, the gate also refuses any file name that
+  starts with `.git` and holds a byte outside printable ASCII. The gate turns off git replace refs
+  (`GIT_NO_REPLACE_OBJECTS=1`), so a replaced commit cannot hide its files from history checks or scans. Even with such
+  a file in place, the scan of every reachable blob runs from an empty folder, so it still sees a secret in the history.
 - On a Mac, a missing tool is skipped with a note unless `FLIGHT_STRICT=1`; lands pass `FLIGHT_STRICT=1`. A host that
   isn't a Mac never runs the gate without its tools and term list: it exits 75 so the gate moves to a Mac.
 - Known limits of both scans: they read bytes, so text inside a compressed or UTF-16 file isn't seen; the term check

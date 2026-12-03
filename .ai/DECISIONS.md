@@ -27,7 +27,11 @@ repo is public and names no private term: a list kept outside the repo (`$FLIGHT
 `~/.config/flight-dev/terms.txt`) is checked against the tree, every path, every ref and the whole history, and
 `scripts/term-check.sh --message <file>` checks a commit message before the commit. The secret scan uses gitleaks'
 built-in rules only, and the gate refuses a gitleaks config or ignore file (any letter case) in the repo's root
-folder, in the working tree git lists, or at any path the history names.
+folder, in the working tree git lists, or at any path the history names. Before gitleaks scans, the gate also asks
+the filesystem whether either name exists at the repo root and in the copied working tree, so a name the filesystem
+folds to a control name, such as one spelled with a non-ASCII letter, is caught. Wherever the name checks look, the
+gate also refuses any file name that starts with `.git` and holds a byte outside printable ASCII. The gate turns off
+git replace refs (`GIT_NO_REPLACE_OBJECTS=1`), so a replaced commit cannot hide its files from history checks or scans.
 
 ## 2026-12-03: D7. `approve` needs no confirmation the command can't give
 

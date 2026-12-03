@@ -5,7 +5,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export FLIGHT_CI_NESTED=1
-unset FLIGHT_STRICT
+unset FLIGHT_STRICT GIT_NO_REPLACE_OBJECTS LC_ALL
 term=Bramble'wick'
 export FLIGHT_TERMS_FILE="$tmp/terms.txt"
 printf '%s\n' "$term" > "$FLIGHT_TERMS_FILE"
