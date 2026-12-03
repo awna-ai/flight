@@ -237,3 +237,127 @@ fn other_posts_keep_their_own_array_shapes() {
         None
     );
 }
+
+#[test]
+fn map_form_action_is_refused() {
+    let mut value = fixture("01-pr-review.json");
+    let field = value.pointer_mut("/action").unwrap();
+    let variant = field.as_str().unwrap().to_owned();
+    *field = json!({variant: null});
+    assert_eq!(
+        decode_post(&value.to_string()).unwrap_err().phrase(),
+        "a malformed field"
+    );
+}
+
+#[test]
+fn map_form_status_is_refused() {
+    let mut value = fixture("05-reply-taken.json");
+    let field = value.pointer_mut("/status").unwrap();
+    let variant = field.as_str().unwrap().to_owned();
+    *field = json!({variant: null});
+    assert_eq!(
+        decode_post(&value.to_string()).unwrap_err().phrase(),
+        "a malformed field"
+    );
+}
+
+#[test]
+fn map_form_reason_is_refused() {
+    let mut value = fixture("08-reply-declined-expired.json");
+    let field = value.pointer_mut("/reason").unwrap();
+    let variant = field.as_str().unwrap().to_owned();
+    *field = json!({variant: null});
+    assert_eq!(
+        decode_post(&value.to_string()).unwrap_err().phrase(),
+        "a malformed field"
+    );
+}
+
+#[test]
+fn map_form_trust_is_refused() {
+    let mut value = fixture("14-review-task.json");
+    let field = value.pointer_mut("/note/trust").unwrap();
+    let variant = field.as_str().unwrap().to_owned();
+    *field = json!({variant: null});
+    assert_eq!(
+        decode_task(&serde_json::to_vec(&value).unwrap())
+            .unwrap_err()
+            .phrase(),
+        "a malformed field"
+    );
+}
+
+#[test]
+fn map_form_fetched_kind_is_refused() {
+    let mut value = fixture("14-review-task.json");
+    let field = value.pointer_mut("/fetched/0/what").unwrap();
+    let variant = field.as_str().unwrap().to_owned();
+    *field = json!({variant: null});
+    assert_eq!(
+        decode_task(&serde_json::to_vec(&value).unwrap())
+            .unwrap_err()
+            .phrase(),
+        "a malformed field"
+    );
+}
+
+#[test]
+fn map_form_side_is_refused() {
+    let mut value = fixture("16-review-result.json");
+    let field = value.pointer_mut("/review/comments/0/side").unwrap();
+    let variant = field.as_str().unwrap().to_owned();
+    *field = json!({variant: null});
+    assert_eq!(
+        decode_result(&serde_json::to_vec(&value).unwrap(), Action::PrReview)
+            .unwrap_err()
+            .phrase(),
+        "a malformed field"
+    );
+}
+
+#[test]
+fn map_form_post_mode_is_refused() {
+    let mut value = fixture("18-minimal-config.json");
+    value["flight"][0]["post"] = json!("held");
+    let field = value.pointer_mut("/flight/0/post").unwrap();
+    let variant = field.as_str().unwrap().to_owned();
+    *field = json!({variant: null});
+    assert_eq!(
+        decode_config_json(&serde_json::to_vec(&value).unwrap())
+            .unwrap_err()
+            .phrase(),
+        "a malformed field"
+    );
+}
+
+#[test]
+fn map_form_command_outcome_is_refused() {
+    let mut value = fixture("16-review-result.json");
+    let field = value.pointer_mut("/status").unwrap();
+    let variant = field.as_str().unwrap().to_owned();
+    *field = json!({variant: null});
+    assert_eq!(
+        decode_result(&serde_json::to_vec(&value).unwrap(), Action::PrReview)
+            .unwrap_err()
+            .phrase(),
+        "a malformed field"
+    );
+}
+
+#[test]
+fn reason_requires_a_string_or_null() {
+    for reason in [json!({"expired": null}), json!([]), json!(1), json!(true)] {
+        let mut value = fixture("08-reply-declined-expired.json");
+        *value.pointer_mut("/reason").unwrap() = reason;
+        assert_eq!(
+            decode_post(&value.to_string()).unwrap_err().phrase(),
+            "a malformed field"
+        );
+    }
+    for reason in [json!("expired"), Value::Null] {
+        let mut value = fixture("08-reply-declined-expired.json");
+        *value.pointer_mut("/reason").unwrap() = reason;
+        assert!(decode_post(&value.to_string()).is_ok());
+    }
+}

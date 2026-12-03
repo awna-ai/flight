@@ -9,6 +9,16 @@ pub(super) fn check_shape(value: &Value) -> Result<(), ContractError> {
 fn walk(value: &Value) -> Result<(), ContractError> {
     if let Value::Object(object) = value {
         for (key, value) in object {
+            // Action, Status, Reason, CommandOutcome, Trust, FetchedKind, Side and PostMode.
+            if matches!(
+                key.as_str(),
+                "action" | "status" | "reason" | "trust" | "what" | "side" | "post"
+            ) {
+                check(
+                    value.is_string() || (key == "reason" && value.is_null()),
+                    "a malformed field",
+                )?;
+            }
             if let Value::Array(items) = value {
                 check(
                     matches!(

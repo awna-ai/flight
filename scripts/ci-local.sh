@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export GIT_NO_REPLACE_OBJECTS=1
+export LC_ALL=C
 
 cleanup() {
     rm -rf "${tmp:-}"
@@ -21,11 +23,15 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$listing" -eq 0 ]; then
+    if [ -e .gitleaksignore ] || [ -e .gitleaks.toml ]; then
+        echo 'ci-local: the working tree holds a gitleaks control file; this repo uses none' >&2
+        exit 1
+    fi
     tmp=$(mktemp -d)
     git ls-files -z --cached --others --exclude-standard | tr '[:upper:]' '[:lower:]' > "$tmp/paths"
     while IFS= read -r -d '' path; do
         case "${path##*/}" in
-            .gitleaksignore | .gitleaks.toml)
+            .gitleaksignore | .gitleaks.toml | .git*[!\ -~]*)
                 echo 'ci-local: the working tree holds a gitleaks control file; this repo uses none' >&2
                 exit 1
                 ;;
@@ -37,7 +43,7 @@ if [ "$listing" -eq 0 ]; then
     done | tr '[:upper:]' '[:lower:]' > "$tmp/root-paths"
     while IFS= read -r -d '' path; do
         case "$path" in
-            .gitleaksignore | .gitleaks.toml)
+            .gitleaksignore | .gitleaks.toml | .git*[!\ -~]*)
                 echo 'ci-local: the working tree holds a gitleaks control file; this repo uses none' >&2
                 exit 1
                 ;;
@@ -46,7 +52,7 @@ if [ "$listing" -eq 0 ]; then
     git rev-list --all --objects | tr '[:upper:]' '[:lower:]' > "$tmp/history-paths"
     while IFS=' ' read -r _object path; do
         case "${path##*/}" in
-            .gitleaksignore | .gitleaks.toml)
+            .gitleaksignore | .gitleaks.toml | .git*[!\ -~]*)
                 echo 'ci-local: the history holds a gitleaks control file; this repo uses none' >&2
                 exit 1
                 ;;
@@ -55,7 +61,7 @@ if [ "$listing" -eq 0 ]; then
     git log --all --root -m --format= --name-only -z | tr '[:upper:]' '[:lower:]' > "$tmp/history-touched-paths"
     while IFS= read -r -d '' path; do
         case "${path##*/}" in
-            .gitleaksignore | .gitleaks.toml)
+            .gitleaksignore | .gitleaks.toml | .git*[!\ -~]*)
                 echo 'ci-local: the history holds a gitleaks control file; this repo uses none' >&2
                 exit 1
                 ;;
@@ -171,6 +177,10 @@ if command -v gitleaks > /dev/null 2>&1; then
                 printf '%s\0' "$path"
             fi
         done < "$tmp/paths" | tar --null -T - -cf - | tar -xf - -C "$tmp/tree"
+        if [ -e "$tmp/tree/.gitleaksignore" ] || [ -e "$tmp/tree/.gitleaks.toml" ]; then
+            echo 'ci-local: the working tree holds a gitleaks control file; this repo uses none' >&2
+            exit 1
+        fi
         gitleaks dir --redact --no-banner "${leak_flags[@]}" "$tmp/tree"
     fi
 else

@@ -60,3 +60,35 @@ fn path_link_and_env_rules() {
         assert!(!is_variable_name(s));
     }
 }
+
+#[test]
+fn further_invisible_ranges_are_refused() {
+    for c in [
+        '\u{034F}',
+        '\u{0600}',
+        '\u{06DD}',
+        '\u{070F}',
+        '\u{0890}',
+        '\u{08E2}',
+        '\u{17B4}',
+        '\u{180B}',
+        '\u{FFF0}',
+        '\u{110BD}',
+        '\u{110CD}',
+        '\u{13430}',
+        '\u{1BCA0}',
+        '\u{E0100}',
+    ] {
+        let text = format!("a{c}b");
+        assert!(
+            !is_plain_text(&text),
+            "plain text accepted U+{:04X}",
+            c as u32
+        );
+        assert!(!is_name(&text), "name accepted U+{:04X}", c as u32);
+    }
+    for text in ["café", "\u{0627}", "😀"] {
+        assert!(is_plain_text(text));
+        assert!(is_name(text));
+    }
+}

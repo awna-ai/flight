@@ -284,6 +284,40 @@ grep -F -x -q 'ci-local: the history holds a gitleaks control file; this repo us
     "$tmp/output" || fail 'control hidden-root: no history refusal'
 echo 'ci_local_test: checked control hidden-root'
 
+# Non-ASCII control look-alikes are refused with byte semantics.
+for name in folded-tree folded-history ordinary-dotfile replaced-history; do
+    new_secret_case "$name"
+    control=$(printf '.gitleak\305\277ignore')
+    where='the working tree'
+    expected=rejected
+    case "$name" in
+        ordinary-dotfile) control=$(printf '.caf\303\251'); expected=clean ;;
+        replaced-history) control=.gitleaksignore ;;
+    esac
+    case "$name" in
+        folded-history | replaced-history)
+            clean=$(git rev-parse HEAD)
+            git checkout -qb side
+            printf 'control\n' > "$control"
+            git add "$control"
+            git commit -qm 'add control file'
+            hidden=$(git rev-parse HEAD)
+            git checkout -q main
+            if [ "$name" = replaced-history ]; then
+                git replace "$hidden" "$clean"
+            fi
+            where='the history'
+            ;;
+        *) printf 'control\n' > "$control" ;;
+    esac
+    expect "$name" "$expected" bash scripts/ci-local.sh
+    if [ "$expected" = rejected ]; then
+        grep -F -x -q "ci-local: $where holds a gitleaks control file; this repo uses none" \
+            "$tmp/output" || fail "$name: no refusal"
+    fi
+    echo "ci_local_test: checked $name"
+done
+
 # Host fixtures isolate prerequisite checks from the checker tests themselves.
 repo="$tmp/host"
 mkdir -p "$repo/tests" "$tmp/stubs"

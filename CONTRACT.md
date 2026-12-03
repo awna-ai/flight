@@ -9,6 +9,7 @@ with new kinds such as `flight/request/2`, served beside version 1.
 ## JSON shape
 
 For every contract type, every struct is a JSON object, never a positional array.
+An enum value is always a JSON string; an absent optional `reason` may be null.
 An array appears only as the value of `fetched`, `comments`, `room`, `flight`, `from`,
 `repos`, `command` or `env`, never inside another array (`a malformed field` otherwise).
 
@@ -50,9 +51,11 @@ set below, including characters decoded from JSON escapes (`not plain text`).
 Radio turns control and invisible characters into spaces when cleaning text. Names must
 not hold any control or Radio invisible character, must have no leading or trailing
 whitespace, and must contain 1 to 64 characters. This prevents Radio from changing a name
-that Flight must match. The invisible set is U+00AD, U+061C, U+115F–U+1160, U+180E,
-U+200B–U+200F, U+2028–U+202E, U+2060–U+206F, U+3164, U+FE00–U+FE0F, U+FEFF,
-U+FFA0, U+FFF9–U+FFFB, U+1D173–U+1D17A and U+E0000–U+E007F.
+that Flight must match. Flight refuses Radio's invisible set and these further format
+and ignorable characters, which is stricter: U+00AD, U+034F, U+0600–U+0605, U+061C, U+06DD, U+070F,
+U+0890–U+0891, U+08E2, U+115F–U+1160, U+17B4–U+17B5, U+180B–U+180F, U+200B–U+200F, U+2028–U+202E,
+U+2060–U+206F, U+3164, U+FE00–U+FE0F, U+FEFF, U+FFA0, U+FFF0–U+FFFB, U+110BD, U+110CD,
+U+13430–U+1343F, U+1BCA0–U+1BCA3, U+1D173–U+1D17A and U+E0000–U+E0FFF.
 
 An encoded post is at most 4 KiB (4096 bytes), measured after JSON escaping. A request
 past this cap is refused and never cut, even if its raw note fits the note cap. A room
