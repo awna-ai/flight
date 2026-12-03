@@ -178,6 +178,14 @@ fn rolling_count_filters_flight_window_and_damaged_records() {
     fs::write(s.path().join("runs/unrelated.json"), "bad").unwrap();
     assert_eq!(r.started_since("alex", 100).unwrap(), 3);
     assert_eq!(r.started_since("sam", 100).unwrap(), 2);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for flight in ["alex", "sam"] {
+        assert_eq!(r.started_since(flight, now - 60).unwrap(), 1);
+        assert_eq!(r.started_since(flight, now + 60).unwrap(), 0);
+    }
     let old = s.path().join("runs/r-6465736b-6.json");
     fs::write(&old, "bad").unwrap();
     fs::File::options()

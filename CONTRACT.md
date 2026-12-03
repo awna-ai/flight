@@ -100,9 +100,10 @@ Every other exit, including termination by a signal, means failed.
 
 The companion begins one record per (room, request seq) before it creates the working
 folder and starts the command, so a request never runs twice. It holds room, seq,
-flight, times, status, reason, exit code and signal, never an environment value, argv, output or fetched content. `per_day` counts
-records started in the last 24 hours. A damaged record counts toward every flight's
-`per_day` while its modification time is in the window.
+flight, times, status, reason, exit code and signal, never an environment value, argv,
+output or fetched content. `per_day` counts records started in the last 24 hours. A
+damaged record counts toward every flight's `per_day` while its modification time is in
+the window.
 
 ### task.json
 

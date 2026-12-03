@@ -207,6 +207,8 @@ pub struct Ran {
     pub elapsed: Duration,
     pub workdir: Option<Workdir>,
 }
+/// The caller must not reap this run's children: do not ignore SIGCHLD or install
+/// a handler that calls waitpid(-1).
 pub fn run(flight: &FlightConfig, task: &Task, workdir: Workdir) -> Ran {
     run_with(
         flight,
@@ -437,10 +439,18 @@ impl ChildGuard {
         result
     }
     fn reap(&mut self) -> std::io::Result<ExitStatus> {
+        self.reap_after(exited(&self.child))
+    }
+    fn reap_after(&mut self, probe: std::io::Result<bool>) -> std::io::Result<ExitStatus> {
         if self.reaped {
             return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
         }
-        self.exited()?;
+        if let Err(error) = probe
+            && error.raw_os_error() == Some(libc::ECHILD)
+        {
+            self.reaped = true;
+            return Err(error);
+        }
         let result = kill_and_reap(&mut self.child);
         if result.is_ok() {
             self.reaped = true;
@@ -522,6 +532,64 @@ mod tests {
         );
         assert!(guard.reaped, "externally reaped child must disable signals");
         assert_eq!(guard.reap().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    }
+
+    #[test]
+    fn reap_probe_disarms_externally_reaped_child() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut status = 0;
+        // SAFETY: pid is this test's child and status is writable storage.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        let mut guard = ChildGuard {
+            child,
+            reaped: false,
+        };
+        assert_eq!(guard.reap().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+        assert!(guard.reaped, "reap's own probe must disable signals");
+    }
+
+    #[test]
+    fn probe_error_still_kills_leader_and_child() {
+        let file = std::env::temp_dir().join(format!("flight-probe-{}", std::process::id()));
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 60 & echo $! > \"$1\"; sleep 60", "sh"])
+            .arg(&file)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let leader = child.id();
+        let mut guard = ChildGuard {
+            child,
+            reaped: false,
+        };
+        let start = Instant::now();
+        let background = loop {
+            if let Ok(s) = fs::read_to_string(&file)
+                && let Ok(pid) = s.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        };
+        let result = guard.reap_after(Err(std::io::Error::from_raw_os_error(libc::EINTR)));
+        assert!(
+            result.is_ok(),
+            "a probe error must still kill and reap the group"
+        );
+        assert!(guard.reaped);
+        let start = Instant::now();
+        while !(gone(leader) && gone(background)) && start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = fs::remove_file(file);
+        assert!(gone(leader), "leader survived reap");
+        assert!(gone(background), "background child survived reap");
     }
 
     #[test]

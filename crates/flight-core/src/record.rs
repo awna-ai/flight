@@ -175,7 +175,10 @@ impl Records {
         }
         Ok(Some(record))
     }
-    pub fn started_since(&self, flight: &str, since: u64) -> Result<u32, RunError> {
+    /// Counts this flight's records started at or after `since_unix_secs`, seconds since the Unix epoch (the unit of
+    /// `RunRecord::started`). A damaged record counts toward every flight while its modification time is in the
+    /// window.
+    pub fn started_since(&self, flight: &str, since_unix_secs: u64) -> Result<u32, RunError> {
         let mut count = 0u32;
         for entry in fs::read_dir(self.state.join("runs"))? {
             let entry = entry?;
@@ -187,10 +190,10 @@ impl Records {
                 continue;
             };
             let counts = match self.get(&key) {
-                Ok(Some(record)) => record.flight == flight && record.started >= since,
+                Ok(Some(record)) => record.flight == flight && record.started >= since_unix_secs,
                 _ => {
                     let metadata = fs::symlink_metadata(entry.path())?;
-                    metadata.mtime() >= 0 && metadata.mtime() as u64 >= since
+                    metadata.mtime() >= 0 && metadata.mtime() as u64 >= since_unix_secs
                 }
             };
             if counts {
