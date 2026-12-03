@@ -52,7 +52,7 @@ if [ "$listing" -eq 0 ]; then
                 ;;
         esac
     done < "$tmp/history-paths"
-    git log --all -m --format= --name-only -z | tr '[:upper:]' '[:lower:]' > "$tmp/history-touched-paths"
+    git log --all --root -m --format= --name-only -z | tr '[:upper:]' '[:lower:]' > "$tmp/history-touched-paths"
     while IFS= read -r -d '' path; do
         case "${path##*/}" in
             .gitleaksignore | .gitleaks.toml)

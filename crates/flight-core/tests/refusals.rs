@@ -13,6 +13,9 @@ fn escaped_invisible_text_is_refused() {
     let body = r#"{"kind":"flight/request/1","to":"alex","action":"pr.review","params":{"repo":"a/b","pr":5},"note":"ok\u202egnore\u200b"}"#;
     assert!(body.is_ascii());
     assert_eq!(decode_post(body).unwrap_err().phrase(), "not plain text");
+    let tag = r#"{"kind":"flight/request/1","to":"alex","action":"pr.review","params":{"repo":"a/b","pr":5},"note":"ok\udb40\udc49"}"#;
+    assert!(tag.is_ascii());
+    assert_eq!(decode_post(tag).unwrap_err().phrase(), "not plain text");
     for pointer in ["/summary", "/review/body", "/review/comments/0/body"] {
         let mut result = fixture("16-review-result.json");
         *result.pointer_mut(pointer).unwrap() = json!("text\u{2066}\u{200b}");

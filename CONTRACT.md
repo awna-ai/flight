@@ -6,12 +6,16 @@ This is the contract between a requester, the companion and the person's command
 version 1, nothing is removed and nothing changes meaning. A breaking change is version 2,
 with new kinds such as `flight/request/2`, served beside version 1.
 
+## JSON shape
+
+For every contract type, every struct is a JSON object, never a positional array.
+An array appears only as the value of `fetched`, `comments`, `room`, `flight`, `from`,
+`repos`, `command` or `env`, never inside another array (`a malformed field` otherwise).
+
 ## Room posts
 
-Each post is one JSON object. Unknown fields are refused, including nested fields. Other
-room messages are left alone. Structs use objects, never positional arrays. Arrays may
-appear only under `fetched`, `comments`, `room`, `flight`, `from`, `repos`, `command`
-or `env`, and never directly inside another array (`a malformed field` otherwise).
+Each post follows [JSON shape](#json-shape). Unknown fields are refused, including
+nested fields. Other room messages are left alone.
 A kind starting with `flight/` must be one of these three:
 
 | Kind | Fields |
@@ -86,8 +90,8 @@ Every other exit, including termination by a signal, means failed.
 ### task.json
 
 The runner validates the task before encoding it. The command can decode it using the
-same contract. Unknown fields at every level are refused. Serialized tasks are at most
-65536 bytes; size is checked before decoding.
+same contract. [JSON shape](#json-shape) applies. Unknown fields at every level are
+refused. Serialized tasks are at most 65536 bytes; size is checked before decoding.
 
 | Field | Rule |
 | --- | --- |
@@ -130,8 +134,9 @@ Nullable task fields may be omitted on input and always serialize as null when a
 
 ### result.json
 
-A result is at most 1048576 bytes. The size is checked before parsing. Invalid UTF-8,
-unknown fields at any level and malformed fields are refused.
+A result follows [JSON shape](#json-shape) and is at most 1048576 bytes. The size is
+checked before parsing. Invalid UTF-8, unknown fields at any level and malformed fields
+are refused.
 
 | Field | Rule |
 | --- | --- |
@@ -152,7 +157,8 @@ exactly `LEFT` or `RIGHT`, and `body` is plain text of 1 to 8192 bytes.
 
 `flights.toml` describes the companion's member, rooms and flights. The file's location,
 mode and owner checks belong to the config step and are described there when it lands.
-This step defines the types; TOML parsing belongs to the config step.
+This step defines the types; their JSON form follows [JSON shape](#json-shape).
+TOML parsing belongs to the config step.
 
 ```toml
 member = "alex"

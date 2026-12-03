@@ -268,6 +268,22 @@ for name in shared-empty newline-folder; do
     echo "ci_local_test: checked control $name"
 done
 
+# Root paths must be checked even when git log hides root commit changes.
+new_secret_case control-hidden-root
+git config log.showRoot false
+git checkout -q --orphan hidden-root
+git rm -qrf .
+mkdir z
+: > .a
+: > z/.gitleaksignore
+git add .a z/.gitleaksignore
+git commit -qm 'add root files'
+git checkout -q main
+expect 'control hidden-root' rejected bash scripts/ci-local.sh
+grep -F -x -q 'ci-local: the history holds a gitleaks control file; this repo uses none' \
+    "$tmp/output" || fail 'control hidden-root: no history refusal'
+echo 'ci_local_test: checked control hidden-root'
+
 # Host fixtures isolate prerequisite checks from the checker tests themselves.
 repo="$tmp/host"
 mkdir -p "$repo/tests" "$tmp/stubs"
