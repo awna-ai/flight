@@ -9,7 +9,7 @@ if [ "$#" -ne 0 ] && { [ "$#" -ne 2 ] || [ "$1" != --message ]; }; then
     exit 2
 fi
 
-terms=${FLIGHT_TERMS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/flight-dev/terms.txt}
+terms=${FLIGHT_TERMS_FILE:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/flight-dev/terms.txt}
 if [ ! -f "$terms" ] || [ ! -r "$terms" ]; then
     if [ "${FLIGHT_STRICT:-}" = 1 ]; then
         printf 'term-check: no term list at %s\n' "$terms" >&2

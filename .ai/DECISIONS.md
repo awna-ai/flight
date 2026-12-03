@@ -6,9 +6,10 @@ each one leads to.
 ## 2026-12-03: D8. The gate is local
 
 The repo has no hosted CI. A change lands on `main` only after `bash scripts/ci-local.sh` passes on the machine that
-lands it: shellcheck, the term check, gitleaks, and, once the Cargo workspace exists, `cargo fmt`, `cargo clippy` with
-warnings denied and `cargo test`, all locked. A tool missing on that machine is skipped with a note, unless
-`FLIGHT_STRICT=1`, which makes a missing tool a failure. The repo is public and names no private term: a list kept
+lands it: shellcheck, the term check, gitleaks, and, once the Cargo workspace exists, `cargo fmt --check`, and
+`cargo clippy` with warnings denied and `cargo test`, both locked. On a Mac, a tool missing on that machine is skipped
+with a note, unless `FLIGHT_STRICT=1`, which makes a missing tool a failure; lands pass `FLIGHT_STRICT=1`. A host that
+isn't a Mac never runs the gate without its tools: it exits 75, so the gate moves to a Mac. The repo is public and names no private term: a list kept
 outside the repo (`$FLIGHT_TERMS_FILE`, by default `~/.config/flight-dev/terms.txt`) is checked against the tree, every
 path, every ref and the whole history, and `scripts/term-check.sh --message <file>` checks a commit message before
 the commit.
@@ -16,12 +17,15 @@ the commit.
 ## 2026-12-03: D7. `approve` needs no confirmation the command can't give
 
 `flight approve` and the companion's socket trust any process running as the person, the person's own command
-included. A confirmation the command can't give was considered and not built: a command that can run a shell as the
-person already holds the person's `gh` sign-in and the Radio socket, so it can post the review or the reply itself,
-and a confirmation on `approve` would stop nothing it couldn't do anyway. A command that can't run a shell can't reach
-the socket. So the controls are the ready-made commands' allowlist floor and `flight check`'s warning on a shell rule,
-and the trust is a named gap (`SECURITY.md` X3). Revisit if Flight ever holds a credential, or a step, that the
-command can't otherwise reach.
+included. A confirmation the command can't give was considered and not built: a command with an unrestricted shell as
+the person already holds the person's `gh` sign-in, so it can post a review itself, and a confirmation on `approve`
+would stop nothing it couldn't do anyway. A command that can't run a shell can't reach the socket. The case in between
+is a shell inside a sandbox with no network: it can't write to GitHub, so it must not reach the socket either. The
+ready-made commands never grant one a socket path, and their step checks live, on macOS and on Linux, that the
+sandboxed agent can't connect to a local socket. So the controls are the ready-made commands' floor and
+`flight check`'s warning on a shell rule, and the trust is a named gap (`SECURITY.md` X3). Revisit if Flight ever
+holds a credential, or a step, that the command can't otherwise reach, or if a sandboxed agent can reach a local
+socket.
 
 ## 2026-12-03: D6. Fetched content is untrusted, and only the diff is reviewed
 

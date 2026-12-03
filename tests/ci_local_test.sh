@@ -15,9 +15,7 @@ git init -q "$repo"
 git -C "$repo" config user.name Test
 git -C "$repo" config user.email test@example.invalid
 git -C "$repo" config commit.gpgsign false
-if [ -d "$root/scripts" ]; then
-    cp -R "$root/scripts" "$repo/scripts"
-fi
+cp -R "$root/scripts" "$repo/scripts"
 cp "$root/tests/term_check_test.sh" "$repo/tests/term_check_test.sh"
 git -C "$repo" add .
 git -C "$repo" commit -qm 'add checks'
@@ -38,7 +36,7 @@ expect() {
     fi
 }
 expect clean clean bash scripts/ci-local.sh
-if ! grep -F -q 'ci-local: no Cargo.toml yet, skipping the Rust checks' "$tmp/output"; then
+if ! grep -E -q 'ci-local: (no Cargo.toml yet|cargo is missing), skipping the Rust checks' "$tmp/output"; then
     echo 'ci_local_test: FAIL clean: expected diagnostic absent'
     failed=1
 fi
@@ -56,6 +54,190 @@ if ! grep -F -q 'names a private term' "$tmp/output"; then
     echo 'ci_local_test: FAIL content: expected diagnostic absent'
     failed=1
 fi
+
+fail() {
+    printf 'ci_local_test: FAIL %s\n' "$1"
+    failed=1
+}
+
+# Every secret case starts with independent refs and copied checks.
+new_secret_case() {
+    repo="$tmp/secret-$1"
+    mkdir -p "$repo/tests"
+    cp -R "$root/scripts" "$repo/scripts"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$repo/tests/term_check_test.sh"
+    git init -q "$repo"
+    cd "$repo"
+    git config user.name Test
+    git config user.email test@example.invalid
+    git config commit.gpgsign false
+    git symbolic-ref HEAD refs/heads/main
+    git add .
+    git commit -qm 'add checks'
+}
+
+if command -v gitleaks > /dev/null 2>&1; then
+    token="ghp_$(printf '%s' 'aB3dE7gH9jK2mN4pQ6sT8vW0xY1zC5rF9uL2')"
+    # Verify that the fixture exercises a built-in rule before trusting the cases.
+    printf '[extend]\nuseDefault = true\n' > "$tmp/default.toml"
+    mkdir "$tmp/noignore"
+    status=0
+    printf '%s\n' "$token" | gitleaks stdin --redact --no-banner \
+        --config "$tmp/default.toml" --gitleaks-ignore-path "$tmp/noignore" \
+        --ignore-gitleaks-allow > "$tmp/probe" 2>&1 || status=$?
+    [ "$status" -eq 1 ] || fail 'secret fixture: default rules did not flag the token'
+    for name in tracked config ignore inline merge attributes tag orphan; do
+        new_secret_case "$name"
+        case "$name" in
+            tracked | config | ignore | inline)
+                if [ "$name" = inline ]; then
+                    printf '%s # gitleaks:allow\n' "$token" > notes.txt
+                else
+                    printf '%s\n' "$token" > notes.txt
+                fi
+                case "$name" in
+                    config)
+                        printf '[extend]\nuseDefault = true\n[allowlist]\npaths = [".*"]\n' > .gitleaks.toml
+                        ;;
+                    ignore) printf '*\n' > .gitleaksignore ;;
+                esac
+                git add .
+                git commit -qm 'add text'
+                ;;
+            merge)
+                printf 'base\n' > notes.txt
+                git add notes.txt
+                git commit -qm 'add base'
+                git checkout -qb side
+                printf 'side\n' > notes.txt
+                git commit -qam 'change side'
+                git checkout -q main
+                printf 'main\n' > notes.txt
+                git commit -qam 'change main'
+                if git merge --no-ff side -m 'combine' > "$tmp/merge-output" 2>&1; then
+                    fail 'merge fixture: expected a conflict'
+                fi
+                printf '%s\n' "$token" > notes.txt
+                git add notes.txt
+                git commit -qm 'resolve conflict'
+                git rm -q notes.txt
+                git commit -qm 'remove text'
+                ;;
+            attributes)
+                printf '* -diff\n' > .gitattributes
+                printf '%s\n' "$token" > notes.txt
+                git add .
+                git commit -qm 'add text'
+                git rm -q notes.txt
+                git commit -qm 'remove text'
+                ;;
+            tag | orphan)
+                printf '%s\n' "$token" > "$tmp/blob"
+                git tag t "$(git hash-object -w "$tmp/blob")"
+                if [ "$name" = orphan ]; then
+                    git symbolic-ref HEAD refs/heads/unborn
+                fi
+                ;;
+        esac
+        expect "secret $name" rejected bash scripts/ci-local.sh
+        if grep -F -q -- "$token" "$tmp/output"; then
+            fail "secret $name: output exposed the token"
+        fi
+        # Distinguish a secret finding from an unrelated earlier gate failure.
+        grep -E -q 'leaks found: [1-9]' "$tmp/output" || fail "secret $name: no secret finding"
+        printf 'ci_local_test: checked secret %s\n' "$name"
+    done
+else
+    echo 'ci_local_test: secret-scan cases skipped (gitleaks is missing)'
+fi
+
+# Host fixtures isolate prerequisite checks from the checker tests themselves.
+repo="$tmp/host"
+mkdir -p "$repo/tests" "$tmp/stubs"
+cp -R "$root/scripts" "$repo/scripts"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$repo/tests/term_check_test.sh"
+git init -q "$repo"
+cd "$repo"
+git config user.name Test
+git config user.email test@example.invalid
+git config commit.gpgsign false
+git add .
+git commit -qm 'add checks'
+cat > "$tmp/stubs/uname" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$STUB_UNAME"
+STUB
+for tool in shellcheck gitleaks cargo; do
+    cat > "$tmp/stubs/$tool" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$0 $*" >> "$STUB_CALLS"
+if [ "${1:-}" = stdin ]; then
+    cat > /dev/null
+fi
+exit 0
+STUB
+done
+chmod 755 "$tmp/stubs/"*
+only() {
+    local tool
+    rm -rf "$tmp/only"
+    mkdir "$tmp/only"
+    for tool in bash dirname git rm mktemp awk sed grep tr cut sort wc cat tar mkdir; do
+        ln -s "$(command -v "$tool")" "$tmp/only/$tool"
+    done
+    ln -s "$tmp/stubs/uname" "$tmp/only/uname"
+    for tool in shellcheck gitleaks cargo; do
+        [ "$tool" = "${1:-}" ] || ln -s "$tmp/stubs/$tool" "$tmp/only/$tool"
+    done
+}
+gate() {
+    status=0
+    : > "$tmp/calls"
+    PATH="$tmp/only" STUB_CALLS="$tmp/calls" "$BASH" scripts/ci-local.sh "$@" \
+        > "$tmp/out" 2> "$tmp/err" || status=$?
+}
+cannot_run() {
+    [ "$status" -eq 75 ] || fail "$1: expected exit 75, got $status"
+    [ ! -s "$tmp/out" ] || fail "$1: stdout was not empty"
+    [ "$(wc -l < "$tmp/err")" -eq 1 ] || fail "$1: stderr was not one line"
+    grep -F -q 'this Linux host cannot run the gate' "$tmp/err" || fail "$1: no host diagnostic"
+    grep -F -q -- "$1" "$tmp/err" || fail "$1: no reason"
+    [ ! -s "$tmp/calls" ] || fail "$1: a stand-in ran"
+}
+for tool in shellcheck gitleaks cargo; do
+    only "$tool"
+    STUB_UNAME=Linux gate
+    cannot_run "$tool"
+done
+only
+FLIGHT_TERMS_FILE="$tmp/absent" STUB_UNAME=Linux gate
+cannot_run 'no term list'
+STUB_UNAME=Linux gate
+[ "$status" -eq 0 ] || fail "Linux complete: expected exit 0, got $status"
+[ -s "$tmp/calls" ] || fail 'Linux complete: no stand-in ran'
+grep -F -q 'ci-local: nested run, skipping tests/ci_local_test.sh' "$tmp/out" || fail 'nested: no skip note'
+grep -F -x -q 'ci-local: all passed, 2 skipped' "$tmp/out" || fail 'nested: skip not counted'
+grep -F -q 'shellcheck --norc' "$tmp/calls" || fail 'shellcheck: rc file not disabled'
+only gitleaks
+STUB_UNAME=Darwin gate
+[ "$status" -eq 0 ] || fail "Darwin missing: expected exit 0, got $status"
+grep -F -q 'gitleaks is missing' "$tmp/out" || fail 'Darwin missing: no note'
+STUB_UNAME=Darwin FLIGHT_STRICT=1 gate
+[ "$status" -eq 1 ] || fail "Darwin strict: expected exit 1, got $status"
+STUB_UNAME=Linux FLIGHT_STRICT=1 gate --list
+[ "$status" -eq 0 ] || fail "listing: expected exit 0, got $status"
+[ ! -s "$tmp/calls" ] || fail 'listing: a stand-in ran'
+STUB_UNAME=Linux gate --bad
+[ "$status" -eq 2 ] || fail "bad flag: expected exit 2, got $status"
+
+# No HOME and no configured list is a normal missing-list result.
+status=0
+(unset HOME XDG_CONFIG_HOME FLIGHT_TERMS_FILE; bash scripts/term-check.sh) \
+    > "$tmp/out" 2> "$tmp/err" || status=$?
+[ "$status" -eq 0 ] || fail "unset HOME: expected exit 0, got $status"
+grep -F -q 'no term list' "$tmp/out" || fail 'unset HOME: no missing-list note'
+[ ! -s "$tmp/err" ] || fail 'unset HOME: unexpected stderr'
+
 if [ "$failed" -ne 0 ]; then
     exit 1
 fi

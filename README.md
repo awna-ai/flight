@@ -40,8 +40,9 @@ macOS and Linux.
 ## Development
 
 `bash scripts/ci-local.sh` is the whole gate: there is no hosted CI. It runs shellcheck, a check for private terms,
-gitleaks, and the Rust checks once the workspace exists. A missing tool is skipped with a note; `FLIGHT_STRICT=1`
-makes it a failure. The term check reads a list kept outside the repo, from `$FLIGHT_TERMS_FILE` or
+gitleaks, and the Rust checks once the workspace exists. On macOS a missing tool is skipped with a note, and
+`FLIGHT_STRICT=1` makes it a failure. On any other system a missing tool stops the gate with exit 75 (it can't run
+here). The term check reads a list kept outside the repo, from `$FLIGHT_TERMS_FILE` or
 `~/.config/flight-dev/terms.txt`, and skips with a note when there is none.
 
 ## License

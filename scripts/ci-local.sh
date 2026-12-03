@@ -26,19 +26,17 @@ if [ "$listing" -eq 0 ]; then
     host=$(uname -s)
     if [ "$host" != Darwin ]; then
         reason=''
-        if [ "${FLIGHT_STRICT:-}" = 1 ]; then
-            for tool in shellcheck gitleaks cargo; do
-                if ! command -v "$tool" > /dev/null 2>&1; then
-                    reason="$tool is missing (FLIGHT_STRICT=1)"
-                    break
-                fi
-            done
-            if [ -z "$reason" ]; then
-                # This is the path term-check.sh reads.
-                terms=${FLIGHT_TERMS_FILE:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/flight-dev/terms.txt}
-                if [ ! -f "$terms" ] || [ ! -r "$terms" ]; then
-                    reason="no term list at $terms (FLIGHT_STRICT=1)"
-                fi
+        for tool in shellcheck gitleaks cargo; do
+            if ! command -v "$tool" > /dev/null 2>&1; then
+                reason="$tool is missing"
+                break
+            fi
+        done
+        if [ -z "$reason" ]; then
+            # This is the path term-check.sh reads.
+            terms=${FLIGHT_TERMS_FILE:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/flight-dev/terms.txt}
+            if [ ! -f "$terms" ] || [ ! -r "$terms" ]; then
+                reason="no term list at $terms"
             fi
         fi
         if [ -n "$reason" ]; then
@@ -51,7 +49,7 @@ fi
 
 skipped=0
 missing() {
-    if [ "${FLIGHT_STRICT:-}" = 1 ]; then
+    if [ "$listing" -eq 0 ] && [ "${FLIGHT_STRICT:-}" = 1 ]; then
         printf 'ci-local: %s is missing (FLIGHT_STRICT=1)\n' "$1" >&2
         exit 1
     fi
@@ -66,9 +64,9 @@ run() {
     fi
 }
 if command -v shellcheck > /dev/null 2>&1; then
-    echo 'shellcheck scripts/*.sh tests/*.sh'
+    echo 'shellcheck --norc scripts/*.sh tests/*.sh'
     if [ "$listing" -eq 0 ]; then
-        shellcheck scripts/*.sh tests/*.sh
+        shellcheck --norc scripts/*.sh tests/*.sh
     fi
 else
     missing shellcheck 'the shell checks'
@@ -77,6 +75,9 @@ fi
 run bash tests/term_check_test.sh
 if [ "${FLIGHT_CI_NESTED:-}" != 1 ]; then
     run bash tests/ci_local_test.sh
+else
+    echo 'ci-local: nested run, skipping tests/ci_local_test.sh'
+    skipped=$((skipped + 1))
 fi
 echo 'bash scripts/term-check.sh'
 if [ "$listing" -eq 0 ]; then
@@ -92,16 +93,30 @@ if [ "$listing" -eq 0 ]; then
 fi
 
 if command -v gitleaks > /dev/null 2>&1; then
-    if git rev-parse --verify -q HEAD > /dev/null; then
-        run gitleaks git --redact --no-banner .
+    if [ "$listing" -eq 0 ]; then
+        tmp=$(mktemp -d)
+        printf '[extend]\nuseDefault = true\n' > "$tmp/gitleaks.toml"
+        mkdir "$tmp/noignore"
+    fi
+    leak_flags=(--config "${tmp:-<tmp>}/gitleaks.toml"
+        --gitleaks-ignore-path "${tmp:-<tmp>}/noignore" --ignore-gitleaks-allow)
+    if [ "$listing" -eq 1 ] || [ -n "$(git rev-list -n 1 --all)" ]; then
+        run gitleaks git --redact --no-banner "${leak_flags[@]}" .
         echo "{ git log --all --format=%B; git for-each-ref refs/tags --format='%(contents)'; } | gitleaks stdin --redact --no-banner"
         if [ "$listing" -eq 0 ]; then
-            { git log --all --format=%B; git for-each-ref refs/tags --format='%(contents)'; } | gitleaks stdin --redact --no-banner
+            { git log --all --format=%B; git for-each-ref refs/tags --format='%(contents)'; } | gitleaks stdin --redact --no-banner "${leak_flags[@]}"
+        fi
+        echo 'git rev-list --all --objects | git cat-file --batch | gitleaks stdin --redact --no-banner'
+        if [ "$listing" -eq 0 ]; then
+            git rev-list --all --objects --no-object-names \
+                | git cat-file --batch-check='%(objecttype) %(objectname)' \
+                | awk '$1 == "blob" { print $2 }' \
+                | git cat-file --batch='' \
+                | gitleaks stdin --redact --no-banner "${leak_flags[@]}"
         fi
     fi
     echo 'gitleaks dir --redact --no-banner <tmp>'
     if [ "$listing" -eq 0 ]; then
-        tmp=$(mktemp -d)
         mkdir "$tmp/tree"
         git ls-files -z --cached --others --exclude-standard > "$tmp/paths"
         while IFS= read -r -d '' path; do
@@ -109,7 +124,7 @@ if command -v gitleaks > /dev/null 2>&1; then
                 printf '%s\0' "$path"
             fi
         done < "$tmp/paths" | tar --null -T - -cf - | tar -xf - -C "$tmp/tree"
-        gitleaks dir --redact --no-banner "$tmp/tree"
+        gitleaks dir --redact --no-banner "${leak_flags[@]}" "$tmp/tree"
     fi
 else
     missing gitleaks 'the secret scan'
