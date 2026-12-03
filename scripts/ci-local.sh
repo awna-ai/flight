@@ -24,16 +24,28 @@ if [ "$listing" -eq 0 ]; then
     tmp=$(mktemp -d)
     git ls-files -z --cached --others --exclude-standard > "$tmp/paths"
     while IFS= read -r -d '' path; do
-        case "${path##*/}" in
+        name=$(printf '%s' "${path##*/}" | tr '[:upper:]' '[:lower:]')
+        case "$name" in
             .gitleaksignore | .gitleaks.toml)
                 echo 'ci-local: the working tree holds a gitleaks control file; this repo uses none' >&2
                 exit 1
                 ;;
         esac
     done < "$tmp/paths"
+    for path in .[!.]* ..?* *; do
+        [ -e "$path" ] || continue
+        name=$(printf '%s' "$path" | tr '[:upper:]' '[:lower:]')
+        case "$name" in
+            .gitleaksignore | .gitleaks.toml)
+                echo 'ci-local: the working tree holds a gitleaks control file; this repo uses none' >&2
+                exit 1
+                ;;
+        esac
+    done
     git rev-list --all --objects > "$tmp/history-paths"
     while IFS=' ' read -r _object path; do
-        case "${path##*/}" in
+        name=$(printf '%s' "${path##*/}" | tr '[:upper:]' '[:lower:]')
+        case "$name" in
             .gitleaksignore | .gitleaks.toml)
                 echo 'ci-local: the history holds a gitleaks control file; this repo uses none' >&2
                 exit 1

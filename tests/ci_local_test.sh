@@ -215,6 +215,36 @@ for name in committed removed untracked nested; do
     echo "ci_local_test: checked control $name"
 done
 
+# Case variants and git-ignored root entries must not bypass refusal.
+for name in mixed-committed ignored mixed-history; do
+    new_secret_case "control-$name"
+    control=.GitleaksIgnore
+    where='the working tree'
+    case "$name" in
+        ignored)
+            control=.gitleaksignore
+            printf '%s\n' "$control" > .git/info/exclude
+            ;;
+        mixed-history) control=.Gitleaks.toml ;;
+    esac
+    printf 'control\n' > "$control"
+    if [ "$name" != ignored ]; then
+        git add "$control"
+        git commit -qm 'add control file'
+        if [ "$name" = mixed-history ]; then
+            git rm -q "$control"
+            git commit -qm 'remove control file'
+            where='the history'
+        fi
+    fi
+    status=0
+    bash scripts/ci-local.sh > "$tmp/output" 2>&1 || status=$?
+    [ "$status" -eq 1 ] || fail "control $name: expected exit 1, got $status"
+    grep -F -x -q "ci-local: $where holds a gitleaks control file; this repo uses none" \
+        "$tmp/output" || fail "control $name: no refusal"
+    echo "ci_local_test: checked control $name"
+done
+
 # Host fixtures isolate prerequisite checks from the checker tests themselves.
 repo="$tmp/host"
 mkdir -p "$repo/tests" "$tmp/stubs"

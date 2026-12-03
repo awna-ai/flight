@@ -13,7 +13,8 @@ isn't a Mac never runs the gate without its tools and a term list: it exits 75, 
 repo is public and names no private term: a list kept outside the repo (`$FLIGHT_TERMS_FILE`, by default
 `~/.config/flight-dev/terms.txt`) is checked against the tree, every path, every ref and the whole history, and
 `scripts/term-check.sh --message <file>` checks a commit message before the commit. The secret scan uses gitleaks'
-built-in rules only, and the gate refuses any gitleaks config or ignore file in the tree or the history.
+built-in rules only, and the gate refuses a gitleaks config or ignore file (any letter case) in the repo's root
+folder, in the working tree git lists, or at any path the history names.
 
 ## 2026-12-03: D7. `approve` needs no confirmation the command can't give
 

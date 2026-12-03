@@ -109,11 +109,14 @@ Flight holds no secret. The table names what it touches.
 ## Supply chain
 
 - No hosted CI. The gate is `scripts/ci-local.sh`, run before every change lands: shellcheck (ignoring any committed
-  rc file), the term check over the tree, every path, every ref and the history, gitleaks with its built-in rules only
-  (the gate refuses a committed or untracked gitleaks config or ignore file anywhere in the tree or the history,
-  and ignores allow comments) over the history, every blob any ref
-  reaches, the commit and tag messages and the working tree, and, once the workspace exists, `cargo fmt --check`,
-  `cargo clippy -D warnings --locked` and `cargo test --locked`.
+  rc file), the term check over the tree, every path, every ref and the history, and gitleaks with its built-in rules
+  only over the history, every blob any ref reaches, the commit and tag messages and the working tree; then, once the
+  workspace exists, `cargo fmt --check`, `cargo clippy -D warnings --locked` and `cargo test --locked`.
+- gitleaks reads its own config and ignore files from the folder it scans, and honours allow comments. The gate passes
+  its own config, ignores allow comments, and refuses a file named `.gitleaks.toml` or `.gitleaksignore` in any
+  letter case: one in the repo's root folder (git-ignored or not), one anywhere git lists in the working tree, or one
+  at any path the history names. Even with such a file in place, the scan of every reachable blob runs from an empty
+  folder, so it still sees a secret in the history.
 - On a Mac, a missing tool is skipped with a note unless `FLIGHT_STRICT=1`; lands pass `FLIGHT_STRICT=1`. A host that
   isn't a Mac never runs the gate without its tools and term list: it exits 75 so the gate moves to a Mac.
 - Known limits of both scans: they read bytes, so text inside a compressed or UTF-16 file isn't seen; the term check
