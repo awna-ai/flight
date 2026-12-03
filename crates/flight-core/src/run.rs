@@ -1,0 +1,464 @@
+use crate::config::effective_uid;
+use crate::contract::{self, CommandResult, FlightConfig, Task};
+use std::{
+    ffi::OsString,
+    fmt, fs,
+    io::{Read, Write},
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::{
+            fs::{DirBuilderExt, MetadataExt},
+            process::{CommandExt, ExitStatusExt},
+        },
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunError(pub(crate) &'static str);
+impl RunError {
+    pub fn phrase(&self) -> &'static str {
+        self.0
+    }
+}
+impl fmt::Display for RunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for RunError {}
+impl From<std::io::Error> for RunError {
+    fn from(_: std::io::Error) -> Self {
+        Self("the run could not be stored")
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunKey {
+    room: String,
+    seq: u64,
+}
+impl RunKey {
+    pub fn new(room: &str, seq: u64) -> Result<Self, RunError> {
+        if !contract::is_room_id(room) || !contract::is_json_integer(seq) {
+            return Err(RunError("not a run key"));
+        }
+        Ok(Self {
+            room: room.into(),
+            seq,
+        })
+    }
+    pub fn room(&self) -> &str {
+        &self.room
+    }
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+    pub fn file_stem(&self) -> String {
+        let hex: String = self.room.bytes().map(|b| format!("{b:02x}")).collect();
+        format!("r-{hex}-{}", self.seq)
+    }
+    pub fn from_file_stem(s: &str) -> Option<Self> {
+        let (hex, seq) = s.strip_prefix("r-")?.split_once('-')?;
+        if hex.len() % 2 != 0
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        let bytes: Option<Vec<u8>> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+            .collect();
+        let room = String::from_utf8(bytes?).ok()?;
+        let key = Self::new(&room, seq.parse().ok()?).ok()?;
+        (key.file_stem() == s).then_some(key)
+    }
+}
+#[derive(Debug)]
+pub struct StateDir {
+    path: PathBuf,
+}
+fn private(path: &Path) -> Result<(), RunError> {
+    let m = fs::symlink_metadata(path)?;
+    if !m.is_dir() || m.uid() != effective_uid() || m.mode() & 0o077 != 0 {
+        return Err(RunError("the state folder is not private"));
+    }
+    Ok(())
+}
+fn make_private(path: &Path) -> Result<(), RunError> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
+    };
+    private(path)
+}
+impl StateDir {
+    pub fn open(path: &Path, config_dir: &Path) -> Result<Self, RunError> {
+        if !path.is_absolute() {
+            return Err(RunError("not an absolute path"));
+        }
+        make_private(path)?;
+        let canonical = path.canonicalize()?;
+        match config_dir.canonicalize() {
+            Ok(c) if canonical.starts_with(&c) || c.starts_with(&canonical) => {
+                return Err(RunError("the state folder overlaps the config folder"));
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        };
+        for sub in ["work", "runs"] {
+            make_private(&path.join(sub))?;
+        }
+        Ok(Self { path: path.into() })
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+#[derive(Debug)]
+pub struct Workdir {
+    path: PathBuf,
+    key: RunKey,
+}
+impl Workdir {
+    pub fn create(state: &StateDir, key: &RunKey) -> Result<Self, RunError> {
+        let path = state.path.join("work").join(key.file_stem());
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    RunError("the run already has a working folder")
+                } else {
+                    e.into()
+                }
+            })?;
+        private(&path)?;
+        Ok(Self {
+            path,
+            key: key.clone(),
+        })
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn key(&self) -> &RunKey {
+        &self.key
+    }
+    pub fn remove(self) -> Result<(), RunError> {
+        fs::remove_dir_all(self.path).map_err(Into::into)
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailReason {
+    Setup,
+    Spawn,
+    Exit,
+    Signal,
+    TimedOut,
+    TooMuchOutput,
+    OutputLeftOpen,
+    BadResult,
+    ResultDisagrees,
+}
+impl FailReason {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Setup => "setup",
+            Self::Spawn => "spawn",
+            Self::Exit => "exit",
+            Self::Signal => "signal",
+            Self::TimedOut => "timed_out",
+            Self::TooMuchOutput => "too_much_output",
+            Self::OutputLeftOpen => "output_left_open",
+            Self::BadResult => "bad_result",
+            Self::ResultDisagrees => "result_disagrees",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStatus {
+    Done,
+    Refused,
+    Failed(FailReason),
+}
+pub struct Ran {
+    pub status: RunStatus,
+    pub result: Option<CommandResult>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub elapsed: Duration,
+    pub workdir: Option<Workdir>,
+}
+pub fn run(flight: &FlightConfig, task: &Task, workdir: Workdir) -> Ran {
+    run_with(
+        flight,
+        task,
+        workdir,
+        &|n| std::env::var_os(n),
+        Duration::from_secs(u64::from(task.limits.minutes) * 60),
+    )
+}
+pub fn run_with(
+    flight: &FlightConfig,
+    task: &Task,
+    workdir: Workdir,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    time_limit: Duration,
+) -> Ran {
+    let start = Instant::now();
+    let mut ran = Ran {
+        status: RunStatus::Failed(FailReason::Setup),
+        result: None,
+        exit_code: None,
+        signal: None,
+        elapsed: Duration::ZERO,
+        workdir: None,
+    };
+    let setup = || {
+        task.validate().ok()?;
+        if workdir.path().to_str() != Some(task.workdir.as_str())
+            || task.action != flight.matches.action
+            || task.limits.minutes != flight.limits.minutes
+            || !Path::new(flight.command.first()?).is_absolute()
+        {
+            return None;
+        }
+        contract::encode_task(task).ok()
+    };
+    if let Some(body) = setup() {
+        execute(
+            flight, task, &workdir, env, time_limit, start, body, &mut ran,
+        );
+    }
+    if ran.status == RunStatus::Done {
+        ran.workdir = Some(workdir);
+    } else {
+        let _ = workdir.remove();
+    }
+    ran.elapsed = start.elapsed();
+    ran
+}
+#[allow(clippy::too_many_arguments)]
+fn execute(
+    flight: &FlightConfig,
+    task: &Task,
+    workdir: &Workdir,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    deadline: Duration,
+    start: Instant,
+    body: Vec<u8>,
+    ran: &mut Ran,
+) {
+    let mut command = Command::new(&flight.command[0]);
+    command
+        .args(&flight.command[1..])
+        .env_clear()
+        .current_dir(workdir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    for name in ["PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR"]
+        .into_iter()
+        .chain(
+            ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
+                .into_iter()
+                .filter(|_| cfg!(target_os = "linux")),
+        )
+        .chain(flight.env.iter().map(String::as_str))
+    {
+        if let Some(value) = env(name) {
+            command.env(name, value);
+        }
+    }
+    let child = match command.spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            ran.status = RunStatus::Failed(FailReason::Spawn);
+            return;
+        }
+    };
+    let mut guard = ChildGuard {
+        child,
+        reaped: false,
+    };
+    let (Some(mut input), Some(mut output)) = (guard.child.stdin.take(), guard.child.stdout.take())
+    else {
+        return;
+    };
+    if !nonblocking(input.as_raw_fd()) || !nonblocking(output.as_raw_fd()) {
+        return;
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancelled = cancel.clone();
+    let writer = thread::Builder::new().spawn(move || {
+        let mut bytes = body.as_slice();
+        while !bytes.is_empty() && !cancelled.load(Ordering::Relaxed) && start.elapsed() < deadline
+        {
+            match input.write(bytes) {
+                Ok(0) => break,
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => (),
+                Err(_) => break,
+            }
+        }
+    });
+    let Ok(writer) = writer else {
+        return;
+    };
+    let writer = WriterGuard {
+        cancel,
+        writer: Some(writer),
+    };
+    let mut bytes = Vec::new();
+    let mut eof = false;
+    let mut status = None;
+    let mut reaped_at = None;
+    let failure = loop {
+        if start.elapsed() >= deadline {
+            break Some(FailReason::TimedOut);
+        }
+        if !eof {
+            let mut buffer = [0; 8192];
+            let size = buffer
+                .len()
+                .min(task.limits.result_max_bytes + 1 - bytes.len());
+            match output.read(&mut buffer[..size]) {
+                Ok(0) => eof = true,
+                Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break Some(FailReason::BadResult),
+            }
+            if bytes.len() > task.limits.result_max_bytes {
+                break Some(FailReason::TooMuchOutput);
+            }
+        }
+        if status.is_none() {
+            match exited(&guard.child) {
+                Ok(true) => match guard.reap() {
+                    Ok(s) => {
+                        status = Some(s);
+                        reaped_at = Some(Instant::now());
+                    }
+                    Err(_) => break Some(FailReason::Setup),
+                },
+                Ok(false) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => (),
+                Err(_) => break Some(FailReason::Setup),
+            }
+        }
+        if status.is_some() && eof {
+            break None;
+        }
+        if reaped_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)) {
+            break Some(FailReason::OutputLeftOpen);
+        }
+        thread::sleep(Duration::from_millis(5).min(deadline.saturating_sub(start.elapsed())));
+    };
+    if status.is_none() {
+        status = guard.reap().ok();
+    }
+    drop(writer);
+    if let Some(s) = status {
+        ran.exit_code = s.code();
+        ran.signal = s.signal();
+    }
+    ran.status = if let Some(f) = failure {
+        RunStatus::Failed(f)
+    } else {
+        match ran.exit_code {
+            Some(0) => match contract::decode_result(&bytes, task.action) {
+                Ok(result) if result.status == contract::CommandOutcome::Done => {
+                    ran.result = Some(result);
+                    RunStatus::Done
+                }
+                Ok(_) => RunStatus::Failed(FailReason::ResultDisagrees),
+                Err(_) => RunStatus::Failed(FailReason::BadResult),
+            },
+            Some(2) => RunStatus::Refused,
+            Some(_) => RunStatus::Failed(FailReason::Exit),
+            None => RunStatus::Failed(FailReason::Signal),
+        }
+    };
+}
+struct WriterGuard {
+    cancel: Arc<AtomicBool>,
+    writer: Option<thread::JoinHandle<()>>,
+}
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(w) = self.writer.take() {
+            let _ = w.join();
+        }
+    }
+}
+struct ChildGuard {
+    child: Child,
+    reaped: bool,
+}
+impl ChildGuard {
+    fn reap(&mut self) -> std::io::Result<ExitStatus> {
+        let result = kill_and_reap(&mut self.child);
+        if result.is_ok() {
+            self.reaped = true;
+        }
+        result
+    }
+}
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.reap();
+        }
+    }
+}
+fn nonblocking(fd: RawFd) -> bool {
+    // SAFETY: fd refers to a live pipe; both commands take integer arguments.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags != -1 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) != -1
+    }
+}
+fn exited(child: &Child) -> std::io::Result<bool> {
+    // SAFETY: info is writable storage. WNOWAIT reserves the leader's pid and group id until reaping.
+    unsafe {
+        let mut info = std::mem::zeroed::<libc::siginfo_t>();
+        if libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == -1
+        {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(info.si_pid() != 0)
+        }
+    }
+}
+fn kill_and_reap(child: &mut Child) -> std::io::Result<ExitStatus> {
+    // SAFETY: the unreaped leader reserves its pid and the process group id set before exec.
+    unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        libc::kill(child.id() as libc::pid_t, libc::SIGKILL);
+    }
+    child.wait()
+}

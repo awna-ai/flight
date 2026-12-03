@@ -84,11 +84,24 @@ The command is an argv, never a shell line. It runs in its own process group. Th
 limit kills the group. The environment is cleared and rebuilt from `PATH`, `HOME`,
 `USER`, `LOGNAME`, `LANG`, `TMPDIR`, and on Linux `XDG_RUNTIME_DIR` and
 `DBUS_SESSION_BUS_ADDRESS`, plus the flight's `env` names. Values come from the
-service's environment and are never logged.
+service's environment and are never logged. An unset `env` name is left out.
+
+The command's working directory is its working folder: a new `0o700` folder under
+the companion's state folder, never inside the config folder. Standard error is
+discarded. Standard output is read up to the task's `result_max_bytes`; one byte more
+fails the run. When the command exits, every process left in its group is killed.
 
 The command reads one `task.json` on standard input and writes one `result.json` on
-standard output. Exit 0 means done, exit 2 means refused, and exit 3 means failed.
-Every other exit, including termination by a signal, means failed.
+standard output. Exit 0 needs a result with status `done`; otherwise the run failed.
+Exit 2 is refused whatever it printed, and exit 3 means failed. Every other exit,
+including termination by a signal, means failed.
+
+### Run records
+
+One record per (room, request seq) is written before the command starts, so a request
+never runs twice. It holds room, seq, flight, times, status, reason, exit code and
+signal, never an environment value, argv, output or fetched content. `per_day` counts
+records started in the last 24 hours.
 
 ### task.json
 

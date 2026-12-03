@@ -1,0 +1,202 @@
+use flight_core::{
+    record::{RecordStatus, Records},
+    run::{FailReason, Ran, RunKey, RunStatus, StateDir},
+};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "flight-record-{}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&p).unwrap();
+        Self(p)
+    }
+    fn state(&self) -> StateDir {
+        StateDir::open(&self.0.join("state"), &self.0.join("config")).unwrap()
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn ran(status: RunStatus) -> Ran {
+    Ran {
+        status,
+        result: None,
+        exit_code: Some(2),
+        signal: None,
+        elapsed: Duration::ZERO,
+        workdir: None,
+    }
+}
+#[test]
+fn begin_is_exclusive_and_get_round_trips() {
+    let t = Temp::new();
+    let s = t.state();
+    let r = Records::new(&s);
+    let k = RunKey::new("desk", 1).unwrap();
+    assert_eq!(r.get(&k).unwrap(), None);
+    let started = r.begin(&k, "alex", 100).unwrap();
+    assert_eq!(started.status, RecordStatus::Started);
+    assert_eq!(r.get(&k).unwrap(), Some(started));
+    assert_eq!(
+        r.begin(&k, "alex", 101).unwrap_err().phrase(),
+        "the request already ran"
+    );
+    assert!(r.begin(&RunKey::new("desk", 2).unwrap(), "", 100).is_err());
+}
+#[test]
+fn finish_records_status_and_private_log() {
+    let t = Temp::new();
+    let s = t.state();
+    let r = Records::new(&s);
+    for (seq, status, expected, reason) in [
+        (1, RunStatus::Refused, RecordStatus::Refused, None),
+        (
+            2,
+            RunStatus::Failed(FailReason::TimedOut),
+            RecordStatus::Failed,
+            Some("timed_out"),
+        ),
+        (3, RunStatus::Done, RecordStatus::Done, None),
+    ] {
+        let k = RunKey::new("desk", seq).unwrap();
+        let started = r.begin(&k, "alex", 100).unwrap();
+        let done = r.finish(&started, &ran(status), 101).unwrap();
+        assert_eq!(done.status, expected);
+        assert_eq!(done.reason.as_deref(), reason);
+        assert_eq!(done.ended, Some(101));
+        assert_eq!(r.get(&k).unwrap(), Some(done.clone()));
+        assert_eq!(
+            r.finish(&done, &ran(status), 102).unwrap_err().phrase(),
+            "the run is already finished"
+        );
+        assert_eq!(
+            fs::metadata(
+                s.path()
+                    .join("runs")
+                    .join(format!("{}.json", k.file_stem()))
+            )
+            .unwrap()
+            .permissions()
+            .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let log = s.path().join("runs.log");
+    assert_eq!(
+        fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read_to_string(log).unwrap().lines().count(), 3);
+}
+#[test]
+fn damaged_records_and_symlinks_are_refused() {
+    let t = Temp::new();
+    let s = t.state();
+    let r = Records::new(&s);
+    let k = RunKey::new("desk", 1).unwrap();
+    let p = s
+        .path()
+        .join("runs")
+        .join(format!("{}.json", k.file_stem()));
+    fs::write(t.0.join("target"), "{}").unwrap();
+    symlink(t.0.join("target"), &p).unwrap();
+    assert_eq!(r.get(&k).unwrap_err().phrase(), "a run record is damaged");
+    assert!(r.begin(&k, "alex", 1).is_err());
+    fs::remove_file(&p).unwrap();
+    let rec = r.begin(&k, "alex", 1).unwrap();
+    symlink(t.0.join("target"), s.path().join("runs.log")).unwrap();
+    assert!(r.finish(&rec, &ran(RunStatus::Refused), 2).is_err());
+    fs::remove_file(&p).unwrap();
+    for bad in ["{}".to_string(), "x".repeat(4097)] {
+        fs::write(&p, bad).unwrap();
+        assert_eq!(r.get(&k).unwrap_err().phrase(), "a run record is damaged");
+    }
+}
+#[test]
+fn rolling_count_filters_flight_window_and_damaged_records() {
+    let t = Temp::new();
+    let s = t.state();
+    let r = Records::new(&s);
+    for (seq, name, time) in [
+        (1, "alex", 99),
+        (2, "alex", 100),
+        (3, "sam", 101),
+        (4, "alex", 102),
+    ] {
+        r.begin(&RunKey::new("desk", seq).unwrap(), name, time)
+            .unwrap();
+    }
+    fs::write(s.path().join("runs/r-6465736b-5.json"), "bad").unwrap();
+    fs::write(s.path().join("runs/unrelated.json"), "bad").unwrap();
+    assert_eq!(r.started_since("alex", 100).unwrap(), 2);
+}
+#[test]
+fn environment_value_never_reaches_records() {
+    let t = Temp::new();
+    let s = t.state();
+    let records = Records::new(&s);
+    let key = RunKey::new("desk", 1).unwrap();
+    let work = flight_core::run::Workdir::create(&s, &key).unwrap();
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../contract/v1/14-review-task.json")).unwrap();
+    let mut task: flight_core::contract::Task =
+        serde_json::from_value(fixture["value"].clone()).unwrap();
+    task.workdir = work.path().to_str().unwrap().into();
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../contract/v1/19-full-config.json")).unwrap();
+    let mut config: flight_core::contract::Config =
+        serde_json::from_value(fixture["value"].clone()).unwrap();
+    let flight = &mut config.flight[0];
+    flight.command = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "test -n \"$FLIGHT_TEST_LISTED\"; exit 2".into(),
+    ];
+    flight.env = vec!["FLIGHT_TEST_LISTED".into()];
+    flight.matches.action = task.action;
+    flight.limits.minutes = task.limits.minutes;
+    let map = std::collections::HashMap::from([(
+        "FLIGHT_TEST_LISTED",
+        std::ffi::OsString::from("invented-marker-value"),
+    )]);
+    let record = records.begin(&key, &flight.name, 100).unwrap();
+    let result = flight_core::run::run_with(
+        flight,
+        &task,
+        work,
+        &|name| map.get(name).cloned(),
+        Duration::from_secs(1),
+    );
+    assert_eq!(result.status, RunStatus::Refused);
+    records.finish(&record, &result, 101).unwrap();
+    for path in [
+        s.path()
+            .join("runs")
+            .join(format!("{}.json", key.file_stem())),
+        s.path().join("runs.log"),
+    ] {
+        assert!(
+            !fs::read_to_string(path)
+                .unwrap()
+                .contains("invented-marker-value")
+        );
+    }
+}

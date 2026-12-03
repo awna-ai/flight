@@ -1,0 +1,194 @@
+use crate::config::effective_uid;
+use crate::run::{Ran, RunError, RunKey, RunStatus, StateDir};
+use serde::{Deserialize, Serialize};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordStatus {
+    Started,
+    Done,
+    Refused,
+    Failed,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunRecord {
+    pub version: u32,
+    pub room: String,
+    pub seq: u64,
+    pub flight: String,
+    pub started: u64,
+    pub ended: Option<u64>,
+    pub status: RecordStatus,
+    pub reason: Option<String>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+}
+use crate::contract::is_name;
+use std::{
+    fs::{self, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::PathBuf,
+};
+pub struct Records {
+    state: PathBuf,
+}
+impl Records {
+    pub fn new(state: &StateDir) -> Self {
+        Self {
+            state: state.path().to_owned(),
+        }
+    }
+    fn path(&self, key: &RunKey) -> PathBuf {
+        self.state
+            .join("runs")
+            .join(format!("{}.json", key.file_stem()))
+    }
+    pub fn begin(&self, key: &RunKey, flight: &str, now: u64) -> Result<RunRecord, RunError> {
+        if !is_name(flight) {
+            return Err(RunError("not a name"));
+        }
+        let record = RunRecord {
+            version: 1,
+            room: key.room().into(),
+            seq: key.seq(),
+            flight: flight.into(),
+            started: now,
+            ended: None,
+            status: RecordStatus::Started,
+            reason: None,
+            exit_code: None,
+            signal: None,
+        };
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.path(key))
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    RunError("the request already ran")
+                } else {
+                    e.into()
+                }
+            })?;
+        let bytes =
+            serde_json::to_vec(&record).map_err(|_| RunError("the run could not be stored"))?;
+        file.write_all(&bytes)?;
+        Ok(record)
+    }
+    pub fn finish(&self, record: &RunRecord, ran: &Ran, now: u64) -> Result<RunRecord, RunError> {
+        if record.status != RecordStatus::Started {
+            return Err(RunError("the run is already finished"));
+        }
+        let key = RunKey::new(&record.room, record.seq)?;
+        let current = self.get(&key)?.ok_or(RunError("a run record is damaged"))?;
+        if current.status != RecordStatus::Started {
+            return Err(RunError("the run is already finished"));
+        }
+        if current != *record {
+            return Err(RunError("a run record is damaged"));
+        }
+        let mut final_record = record.clone();
+        final_record.ended = Some(now);
+        final_record.exit_code = ran.exit_code;
+        final_record.signal = ran.signal;
+        final_record.status = match ran.status {
+            RunStatus::Done => RecordStatus::Done,
+            RunStatus::Refused => RecordStatus::Refused,
+            RunStatus::Failed(reason) => {
+                final_record.reason = Some(reason.word().into());
+                RecordStatus::Failed
+            }
+        };
+        let bytes = serde_json::to_vec(&final_record)
+            .map_err(|_| RunError("the run could not be stored"))?;
+        let temporary = self
+            .state
+            .join("runs")
+            .join(format!(".{}.tmp", key.file_stem()));
+        match fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)?;
+        file.write_all(&bytes)?;
+        fs::rename(&temporary, self.path(&key))?;
+        let mut log = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.state.join("runs.log"))
+            .map_err(|_| RunError("the run log is not private"))?;
+        let meta = log
+            .metadata()
+            .map_err(|_| RunError("the run log is not private"))?;
+        if !meta.is_file() || meta.uid() != effective_uid() || meta.mode() & 0o077 != 0 {
+            return Err(RunError("the run log is not private"));
+        }
+        let mut line = bytes;
+        line.push(b'\n');
+        log.write_all(&line)?;
+        Ok(final_record)
+    }
+    pub fn get(&self, key: &RunKey) -> Result<Option<RunRecord>, RunError> {
+        let damaged = || RunError("a run record is damaged");
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.path(key))
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(damaged()),
+        };
+        let meta = file.metadata().map_err(|_| damaged())?;
+        if !meta.is_file() || meta.len() > 4096 {
+            return Err(damaged());
+        }
+        let mut bytes = Vec::new();
+        file.take(4097)
+            .read_to_end(&mut bytes)
+            .map_err(|_| damaged())?;
+        if bytes.len() > 4096 {
+            return Err(damaged());
+        }
+        let record: RunRecord = serde_json::from_slice(&bytes).map_err(|_| damaged())?;
+        if record.version != 1
+            || record.room != key.room()
+            || record.seq != key.seq()
+            || !is_name(&record.flight)
+        {
+            return Err(damaged());
+        }
+        Ok(Some(record))
+    }
+    pub fn started_since(&self, flight: &str, since: u64) -> Result<u32, RunError> {
+        let mut count = 0u32;
+        for entry in fs::read_dir(self.state.join("runs"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
+            let Some(key) = RunKey::from_file_stem(stem) else {
+                continue;
+            };
+            if let Ok(Some(record)) = self.get(&key)
+                && record.flight == flight
+                && record.started >= since
+            {
+                count = count.saturating_add(1);
+            }
+        }
+        Ok(count)
+    }
+}

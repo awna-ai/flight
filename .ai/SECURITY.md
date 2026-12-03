@@ -35,7 +35,7 @@ allowlist can't remove. The steps that build each are named by what they build; 
 | Request text → model | the requester's note | F7, F8 | not built |
 | Fetched content → model | a pull request's title, body and diff; a CI log | F7, F8, F18 | not built |
 | Model output → writer | the summary, the review body and its line comments | F5, F9, F14, F15 | not built |
-| Runner → the person's command | `task.json` on standard input, the working folder, the environment | F1, F2, F3, F4, F5 | not built |
+| Runner → the person's command | `task.json` on standard input, the working folder, the environment | F1, F2, F3, F4, F5 | run tests (F1's spawn, F2, F3, F4, F5's result) |
 | The person's command → its provider | whatever the command does; for a ready-made command, the agent's CLI with the allowlist | F6 (ready-made only); gaps X1, X2, X8, X9 | not built |
 | The config and allowlist files → runner | flights, rooms, commands, allowlists | F16 | config tests (F16) |
 | Local processes → the companion's socket | `runs`, `held`, `approve`, `decline` | F17; gap X3 | not built |
@@ -143,6 +143,7 @@ Flight holds no secret. The table names what it touches.
 | X9 | **Network tools carry content out with no hold.** F9 holds only Flight's own writes. An allowlist that grants a web fetch, a search or an MCP server lets text injected into a diff send the working folder's content out. F19 warns on them. | The allowlist is the person's (D2) | never: `check` names it |
 | X10 | **Extended ACLs aren't read.** The owner and mode checks read the mode bits only. On macOS an ACL entry can let another user write a 0600 file or a 0700 folder and still show 0600 or 0700. | Such an entry has to be added by the person or their administrator, or inherited from a folder that has one. | The CLI's `check` step, which can refuse a config file or folder carrying an ACL. |
 | X11 | **The folder checks hold at load only.** Only the config folder and the folders below it must be the person's, and the folder walk down to an allowlist runs once, at load. A run reopens its allowlist by path with `open_private_file`, which checks the final file only. A parent of the config folder writable by someone else lets them move the folder aside between the load and that reopen; the file opened must still be the person's private file. | The default folders sit in the person's home, and the folders below the config folder were checked at load and are writable only by the person; a person who points `XDG_CONFIG_HOME` at a shared place takes that on. | The run step, if it reopens anything but an allowlist, or reopens through a path the load did not check. |
+| X12 | **A process that leaves its process group escapes the group kill.** A command's child that starts its own session or group (`setsid`) is not killed with the group. If it holds the output open, the run fails after a 2-second grace, but the process keeps running as the person. | A process group is the portable unit on macOS and Linux; the command is the person's own | Linux runs move into a cgroup (a later step) |
 
 ## Who to tell
 
@@ -150,6 +151,8 @@ Don't post details of a vulnerability in a public issue. Open an issue that asks
 details, and the owners will reply with one.
 
 ## Change log
+
+- 2026-12-03: the run step builds the command boundary, bounded process groups, private working folders, run records and wait bounds. Gap X12 records processes that leave the group.
 
 - 2026-12-03: first version, before any code. Boundaries, floor rules F1 to F21 (none built) and gaps X1 to X9;
   decision D7 on `approve`.

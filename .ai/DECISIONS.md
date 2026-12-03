@@ -3,6 +3,15 @@
 The decisions this repo was founded on (2026-12-03). Newer decisions go above them. `SECURITY.md` holds the controls
 each one leads to.
 
+## 2026-12-03: D11. The run is one process group, bounded, recorded before it starts
+
+The command runs as its own process group in a fresh `0o700` folder, with standard error discarded and standard
+output bounded. The group is killed when the command exits, on its time limit and on every error path. The leader
+stays unreaped until the group is killed, so the signal cannot reach a reused id. Exit 0 needs a `done` result.
+A run record keyed on room and request seq is created exclusively before the run, so a restart never repeats a
+request. Records and the log hold no environment value, argv or output. `per_day` is a rolling 24 hours counted
+from the records. The companion runs one request at a time, and the wait queue's bounds answer `busy`.
+
 ## 2026-12-03: D10. The config is TOML, read only from the person's private file, and matching says as little as it can
 
 TOML passes through `toml` 0.9.12, pinned exactly, then JSON so it reaches the contract's one decoder. The config

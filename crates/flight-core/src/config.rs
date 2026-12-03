@@ -187,7 +187,7 @@ pub fn open_private_file(path: &Path, uid: u32) -> Result<File, ConfigError> {
 pub fn load_config(dir: &Path) -> Result<LoadedConfig, ConfigError> {
     load_config_owned_by(dir, effective_uid())
 }
-fn effective_uid() -> u32 {
+pub(crate) fn effective_uid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
 }
