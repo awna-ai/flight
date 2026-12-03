@@ -3,6 +3,19 @@
 The decisions this repo was founded on (2026-12-03). Newer decisions go above them. `SECURITY.md` holds the controls
 each one leads to.
 
+## 2026-12-03: D9. The contract is typed once, in `flight-core`, and refuses what it doesn't know
+
+The library crate is `flight-core`; the companion and CLI will be the package `flight`. Every package is unpublished,
+so a name taken on crates.io doesn't bind. `CONTRACT.md` and the fixtures in `contract/v1/` are the contract, and a
+test holds the code to both. Every room post, `task.json`, `result.json` and the config's types refuse unknown fields
+at every level, and every field has a bound. A request whose encoded post passes Radio's 4 KiB is refused, never cut;
+only a room summary is cut, on a character boundary, with a visible mark. Status and reason words are snake_case on
+the wire (`not_taken`, `head_moved`). Names must be ones Radio stores unchanged (no control or invisible character,
+no edge space), because a name Radio cleans could never match a flight's rule. The untrusted label is a required
+field with one value, so a task can't decode without it. Errors are fixed phrases and never quote input. The config's
+types are defined with the contract so the config step and the run step share them; reading `flights.toml` and the
+file checks belong to the config step.
+
 ## 2026-12-03: D8. The gate is local
 
 The repo has no hosted CI. A change lands on `main` only after `bash scripts/ci-local.sh` passes on the machine that
