@@ -31,13 +31,13 @@ allowlist can't remove. The steps that build each are named by what they build; 
 
 | Boundary | What crosses it | Control | Proven how |
 | --- | --- | --- | --- |
-| Requester → runner | a request post: action, parameters, note, the author's host and name | F10, F11, F12, F13, F20 | not built |
+| Requester → runner | a request post: action, parameters, note, the author's host and name | F10, F11, F12, F13, F20 | matching tests (F10, F11, F20); F12 and F13 not built |
 | Request text → model | the requester's note | F7, F8 | not built |
 | Fetched content → model | a pull request's title, body and diff; a CI log | F7, F8, F18 | not built |
 | Model output → writer | the summary, the review body and its line comments | F5, F9, F14, F15 | not built |
 | Runner → the person's command | `task.json` on standard input, the working folder, the environment | F1, F2, F3, F4, F5 | not built |
 | The person's command → its provider | whatever the command does; for a ready-made command, the agent's CLI with the allowlist | F6 (ready-made only); gaps X1, X2, X8, X9 | not built |
-| The config and allowlist files → runner | flights, rooms, commands, allowlists | F16 | not built |
+| The config and allowlist files → runner | flights, rooms, commands, allowlists | F16 | config tests (F16) |
 | Local processes → the companion's socket | `runs`, `held`, `approve`, `decline` | F17; gap X3 | not built |
 | The provider's credentials on disk | a GitHub sign-in, a provider's own files | F3, F6 (the restricted-mode command only), F21; gaps X2, X5, X8 | not built |
 
@@ -60,7 +60,7 @@ allowlist can't remove. The steps that build each are named by what they build; 
 | F13 | **One answer per request, one poller per computer.** A companion posts a claim before it runs and runs only when its claim has the lowest `seq` among that request's claims. Runs are keyed on (room, request `seq`), and the read cursor is saved before a run starts, so a restart never runs a request twice. A first start begins at the room's last `seq`, with no replay of history, and the companion ignores its own posts. A lock file allows one `serve` per computer. | Claim-order, restart, first-start, own-post and second-instance tests (the companion step) |
 | F14 | **Line comments stay in the diff; the head is pinned.** Before posting a review, each line comment is checked against the fetched diff; one outside it moves into the review body. The review is always posted as a comment (`event: "COMMENT"`), never an approval or a request for changes, with the head commit recorded at fetch. `approve` refuses when the pull request has closed or its head has moved, and offers a re-run. | Diff-position tests; a test on the posted body's `event` and `commit_id`; a moved-head and a closed-PR refusal (the review action step, the CLI step) |
 | F15 | **Work products go where they belong.** A review goes to GitHub as one review; the room gets a short summary and a link, never the full output. | A reply-shape test (the companion step) |
-| F16 | **The person's files are the person's.** `flights.toml` and every allowlist must be regular files, mode 0600, owned by the person, or they are refused. An `allow` path is resolved (symlinks followed) and must then sit inside the config folder. Unknown keys are refused. | Mode, owner, symlink-escape and unknown-key tests (the config step) |
+| F16 | **The person's files are the person's.** `flights.toml` and every allowlist must be regular files, mode 0600 or stricter without special mode bits, owned by the person, or they are refused. An `allow` path is resolved (symlinks followed) and must then sit inside the config folder. Unknown keys are refused. | Mode, owner, symlink-escape and unknown-key tests (the config step) |
 | F17 | **The socket is the person's.** The companion's socket is 0600 inside a 0700 state folder and refuses a peer running as another user (the peer's credentials, checked on each connection). | A wrong-mode and a peer-check test (the socket step) |
 | F18 | **Fetch reads only, and only the diff.** The runner fetches with the person's own `gh` sign-in, a cleared environment, prompts off and no pager. It reviews the diff only, never a checkout of the pull request's code, so no code from the pull request runs. | An argv and environment test for each fetch (the review action step) |
 | F19 | **Broad allowlists are named.** `flight check` prints each ready-made flight's effective allowlist and warns, without refusing, on a shell rule, writes outside the working folder, reads of the home folder or a credentials path, network or web tools and MCP servers, and a default mode that skips permissions. It says "not inspected" for any other command's allowlist. | Warning table tests (the CLI step) |

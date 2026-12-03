@@ -158,10 +158,17 @@ exactly `LEFT` or `RIGHT`, and `body` is plain text of 1 to 8192 bytes.
 
 ## The flight config
 
-`flights.toml` describes the companion's member, rooms and flights. The file's location,
-mode and owner checks belong to the config step and are described there when it lands.
-This step defines the types; their JSON form follows [JSON shape](#json-shape).
-TOML parsing belongs to the config step.
+`flights.toml` describes the companion's member, rooms and flights. On macOS it lives in
+`~/Library/Application Support/flight`; on Linux it lives in `$XDG_CONFIG_HOME/flight`
+when that variable is absolute and nonempty, otherwise `~/.config/flight`. HOME must
+be absolute and nonempty on both platforms. macOS ignores XDG_CONFIG_HOME.
+The file is capped at 1 MiB. TOML is converted to JSON and passes the contract's
+single decoder, including its shape and unknown-field checks.
+
+The canonical config folder must be the person's directory, without group or other
+write bits. The file must be regular, owned by the person, without group or other
+permission bits or special mode bits (0600 and 0400 pass). It is opened without
+following a symlink and checked through the opened handle before reading.
 
 ```toml
 member = "alex"
@@ -193,7 +200,9 @@ Repository matching ignores ASCII case, as GitHub does. `command` has 1 to 64 ar
 each 1 to 4096 bytes without NUL. `env` defaults to an empty list of at most 32 unique variable names;
 each name is 1 to 128 bytes and matches `[A-Z_][A-Z0-9_]*`. `allow` is an optional
 relative path with the path rules above (`not a relative path` otherwise), resolved
-relative to the config folder by the config step.
+relative to the config folder. The canonical allowlist path must stay strictly inside
+that folder. The opened allowlist has the same regular-file, owner and mode checks,
+without following a final symlink. Its contents are not read at this step.
 
 `post` is `held`, `direct` or `command`; omitted means `held`. Held writes wait for the
 person's approval; direct writes are posted by the runner; command writes are posted
@@ -203,15 +212,32 @@ by the person's command. `limits` defaults to `minutes = 15`, `wait_minutes = 30
 The config's JSON serialization omits default flight settings and absent `allow`, so
 minimal configs round-trip without filling in those keys.
 
-Structural validation does not check that `command[0]` is absolute, the file's mode
-and owner, that the canonicalized allowlist is inside the config folder, that
-`match.room` names a configured room, or that network rooms are refused. Those checks
-belong to the next config step.
+`command[0]` must be absolute. `match.room` must name a configured room.
+Network rooms are refused until requester keys are checked.
+
+## Matching
+
+The first applicable rule wins. A request from a network room is ignored. A request
+from an unconfigured room is ignored. A request addressed to another member is
+ignored, with exact case-sensitive comparison. Invalid request parameters get
+`not taken`.
+
+The first flight in file order matching action, room, requester host and name, and
+repository runs. Host and name comparisons are exact. A fingerprint rule requires
+the same checked fingerprint; without checked keys it matches nothing. Repository
+comparison ignores ASCII case. An empty repository list matches nothing.
+Every remaining miss gets `not taken`, without a reason.
+
+A requester is the pair of host and name. At most one `not taken` is allowed per
+requester every 60 seconds. The limiter tracks at most 1024 pairs. Before adding a
+new pair at capacity, it removes entries at least 60 seconds old. If still full,
+it stays silent. Time moving backwards does not allow an early reply.
 
 ## Bounds
 
 | Constant | Value | Applies to |
 | --- | --- | --- |
+| `CONFIG_MAX_BYTES` | 1048576 | The config file cap. |
 | `CONTRACT_VERSION` | 1 | The contract major version. |
 | `POST_BODY_MAX_BYTES` | 4096 | The Radio post body cap. |
 | `RADIO_REQUEST_LINE_MAX_BYTES` | 16384 | The Radio socket request line cap. |
