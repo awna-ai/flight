@@ -211,6 +211,9 @@ impl Home {
             .any(|p| matches!(p, Post::Result(p) if p.status == status))
     }
     fn setup(&self, index: usize, binary: bool, per_day: u32) -> Options {
+        self.setup_action(index, binary, per_day, "pr.review")
+    }
+    fn setup_action(&self, index: usize, binary: bool, per_day: u32, action: &str) -> Options {
         let (config_dir, state_dir) = if binary {
             (
                 config::config_dir_for(Platform::current(), Some(self.path.as_os_str()), None)
@@ -233,17 +236,31 @@ impl Home {
         let count = self.path.join("count");
         let runner = self.path.join(format!("run{index}"));
         let capture = self.path.join(format!("cursor-at-run{index}"));
-        fs::write(&runner, format!(r#"#!/bin/sh
+        let result = if action == "pr.review" {
+            r#"{"version":1,"status":"done","summary":"Reviewed.","review":{"body":"Looks good.","comments":[]}}"#
+        } else {
+            r#"{"version":1,"status":"done","summary":"Completed."}"#
+        };
+        fs::write(
+            &runner,
+            format!(
+                r#"#!/bin/sh
 /bin/cp '{}' '{}'
 printf 'run\n' >> '{}'
-printf '%s\n' '{{"version":1,"status":"done","summary":"Reviewed.","review":{{"body":"Looks good.","comments":[]}}}}' > result.json
+printf '%s\n' '{result}' > result.json
 /bin/cat result.json
-"#, state_dir.join("cursors.json").display(), capture.display(), count.display())).unwrap();
+"#,
+                state_dir.join("cursors.json").display(),
+                capture.display(),
+                count.display()
+            ),
+        )
+        .unwrap();
         mode(&runner, 0o700);
         let gh = bin.join("gh");
         fs::write(&gh, r#"#!/bin/sh
 case "$1" in
-pr) printf '%s\n' '{"baseRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"OPEN","title":"Title","body":"Body"}';;
+pr) if [ "$2" = checks ]; then printf '[]\n'; exit 0; fi; printf '%s\n' '{"baseRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"OPEN","title":"Title","body":"Body"}';;
 api) case "$2" in
 -H) printf '%s\n' 'diff --git a/src/lib.rs b/src/lib.rs' '--- a/src/lib.rs' '+++ b/src/lib.rs' '@@ -1 +1 @@' '-old' '+new';;
 *) /bin/cat > /dev/null; printf '%s\n' '{"html_url":"https://github.com/example/widgets/pull/42#review"}';;
@@ -260,7 +277,7 @@ id = "desk"
 name = "review"
 command = ["{}"]
 repos = ["example/widgets"]
-match = {{ action = "pr.review", room = "desk", from = [{{host = "desk", name = "sam"}}] }}
+match = {{ action = "{action}", room = "desk", from = [{{host = "desk", name = "sam"}}] }}
 limits = {{ per_day = {per_day} }}
 "#,
             runner.display()
@@ -681,4 +698,68 @@ fn startup_closes_unfinished_run_and_answers_once() {
         1
     );
     assert_eq!(home.count(), 0);
+}
+
+fn action_answered_once(action: Action, word: &str) {
+    let home = Home::new(true);
+    let options = home.setup_action(0, false, 10, word);
+    let state = options.state_dir.clone();
+    let companion = Companion::start(options);
+    ready(&state);
+    let mut post = request("alex", "example/widgets");
+    if let Post::Request(request) = &mut post {
+        request.action = action;
+    }
+    let seq = home.post(requester(), post);
+    assert!(wait_until(|| home.has_status(seq, Status::Held)));
+    thread::sleep(POLL * 3);
+    companion.stop();
+    assert_eq!(home.count(), 1);
+    assert_eq!(
+        home.posts(seq)
+            .iter()
+            .filter(|p| matches!(p, Post::Result(r) if r.status == Status::Held))
+            .count(),
+        1
+    );
+}
+#[test]
+fn summarize_request_is_answered_once() {
+    action_answered_once(Action::PrSummarize, "pr.summarize");
+}
+#[test]
+fn explain_request_is_answered_once() {
+    action_answered_once(Action::CiExplain, "ci.explain");
+}
+#[test]
+fn damaged_record_does_not_stop_serve() {
+    let home = Home::new(true);
+    let options = home.setup(0, false, 10);
+    let config = options.config_dir.join("flights.toml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("name = \"review\"", "name = \"review\"\npost = \"direct\"");
+    fs::write(config, text).unwrap();
+    let state = StateDir::open(&options.state_dir, &options.config_dir).unwrap();
+    let old_seq = home.post(requester(), request("alex", "example/widgets"));
+    let key = RunKey::new("desk", old_seq).unwrap();
+    let damaged = state
+        .path()
+        .join("runs")
+        .join(format!("{}.json", key.file_stem()));
+    fs::write(&damaged, b"{\"version\":1,").unwrap();
+    let path = options.state_dir.clone();
+    let companion = Companion::start(options);
+    ready(&path);
+    let seq = home.post(requester(), request("alex", "example/widgets"));
+    assert!(wait_until(|| home.has_status(seq, Status::Done)));
+    companion.stop();
+    assert_eq!(home.count(), 1);
+    assert_eq!(
+        home.posts(seq)
+            .iter()
+            .filter(|p| matches!(p, Post::Result(r) if r.status == Status::Done))
+            .count(),
+        1
+    );
 }

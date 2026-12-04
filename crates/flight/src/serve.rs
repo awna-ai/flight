@@ -1,5 +1,5 @@
 use flight_core::{
-    actions::pr_review,
+    actions::{ci_explain, pr_review, pr_summarize},
     config::{self, LoadedConfig},
     contract::*,
     gh::Gh,
@@ -439,6 +439,50 @@ fn work_inner(
         },
     };
     let gh = Gh::with_cancel(env.as_ref(), flight_core::gh::GH_TIME_LIMIT, cancel);
+    let run = |task: &Task,
+               workdir: Workdir,
+               finish: &dyn Fn(
+        &HeldQueue,
+        &CommandResult,
+        Workdir,
+    ) -> Result<ResultPost, flight_core::actions::ActionError>| {
+        let failed = reply(job.key.seq(), Status::Failed);
+        let mut ran = run::run_with_cancel(
+            flight,
+            task,
+            workdir,
+            env.as_ref(),
+            Duration::from_secs(u64::from(task.limits.minutes) * 60),
+            cancel,
+        );
+        if records.finish(record, &ran, now()).is_err() {
+            if let Some(workdir) = ran.workdir.take() {
+                let _ = workdir.remove();
+            }
+            return failed;
+        }
+        match (ran.status, ran.result.take(), ran.workdir.take()) {
+            (RunStatus::Done, Some(result), Some(workdir)) => match HeldQueue::open(state) {
+                Ok(held) => finish(&held, &result, workdir).unwrap_or(failed),
+                Err(_) => {
+                    let _ = workdir.remove();
+                    failed
+                }
+            },
+            (status, _, workdir) => {
+                if let Some(workdir) = workdir {
+                    let _ = workdir.remove();
+                }
+                if status == RunStatus::Refused {
+                    let mut post = reply(job.key.seq(), Status::Declined);
+                    post.reason = Some(Reason::Refused);
+                    post
+                } else {
+                    failed
+                }
+            }
+        }
+    };
     match task.action {
         Action::PrReview => {
             let fetched = match pr_review::fetch(&gh, flight, &task.params, &workdir) {
@@ -449,59 +493,44 @@ fn work_inner(
                 }
             };
             fetched.apply(&mut task);
-            let mut ran = run::run_with_cancel(
-                flight,
-                &task,
-                workdir,
-                env.as_ref(),
-                Duration::from_secs(u64::from(task.limits.minutes) * 60),
-                cancel,
-            );
-            if records.finish(record, &ran, now()).is_err() {
-                if let Some(workdir) = ran.workdir.take() {
-                    let _ = workdir.remove();
-                }
-                return failed;
-            }
-            match (ran.status, ran.result.take(), ran.workdir.take()) {
-                (RunStatus::Done, Some(result), Some(workdir)) => match HeldQueue::open(state) {
-                    Ok(held) => pr_review::finish(
-                        &gh,
-                        flight,
-                        &job.key,
-                        &fetched,
-                        &result,
-                        workdir,
-                        &held,
-                        now(),
-                    )
-                    .unwrap_or(failed),
-                    Err(_) => {
-                        let _ = workdir.remove();
-                        failed
-                    }
-                },
-                (status, _, workdir) => {
-                    if let Some(workdir) = workdir {
-                        let _ = workdir.remove();
-                    }
-                    if status == RunStatus::Refused {
-                        let mut post = reply(job.key.seq(), Status::Declined);
-                        post.reason = Some(Reason::Refused);
-                        post
-                    } else {
-                        failed
-                    }
-                }
-            }
+            run(&task, workdir, &|held, result, workdir| {
+                pr_review::finish(
+                    &gh,
+                    flight,
+                    &job.key,
+                    &fetched,
+                    result,
+                    workdir,
+                    held,
+                    now(),
+                )
+            })
         }
         Action::PrSummarize => {
-            let _ = workdir.remove();
-            failed
+            let fetched = match pr_summarize::fetch(&gh, flight, &task.params, &workdir) {
+                Ok(fetched) => fetched,
+                Err(_) => {
+                    let _ = workdir.remove();
+                    return failed;
+                }
+            };
+            fetched.apply(&mut task);
+            run(&task, workdir, &|held, result, workdir| {
+                pr_summarize::finish(flight, &job.key, &fetched, result, workdir, held, now())
+            })
         }
         Action::CiExplain => {
-            let _ = workdir.remove();
-            failed
+            let fetched = match ci_explain::fetch(&gh, flight, &task.params, &workdir) {
+                Ok(fetched) => fetched,
+                Err(_) => {
+                    let _ = workdir.remove();
+                    return failed;
+                }
+            };
+            fetched.apply(&mut task);
+            run(&task, workdir, &|held, result, workdir| {
+                ci_explain::finish(flight, &job.key, &fetched, result, workdir, held, now())
+            })
         }
     }
 }
@@ -709,11 +738,10 @@ impl<'a> Service<'a> {
         Ok(())
     }
     fn recover(&mut self) -> Result<(), ServeError> {
-        for (key, _) in self.records.unfinished()? {
-            let record = self
-                .records
-                .get(&key)?
-                .ok_or(ServeError::Fixed("a run record is damaged"))?;
+        if self.records.damaged_count()? > 0 {
+            let _ = writeln!(std::io::stderr(), "flight serve: a run record is damaged");
+        }
+        for (key, record) in self.records.unfinished()? {
             if self
                 .held
                 .get(&key)
@@ -1443,6 +1471,72 @@ match={action="pr.review",room="desk",from=[{host="desk",name="alex"},{host="des
         assert_eq!(service.outbox.front().unwrap().1.status, Status::Failed);
         service.recover().unwrap();
         assert_eq!(service.outbox.len(), 1);
+    }
+
+    #[test]
+    fn startup_sweep_skips_damaged_record() {
+        let (_dir, mut service) = service_fixture();
+        let key = RunKey::new("desk", 4).unwrap();
+        service.records.begin(&key, "review", now()).unwrap();
+        let path = service.state.path().join("runs/r-6465736b-5.json");
+        let bytes = b"{\"version\":1,";
+        fs::write(&path, bytes).unwrap();
+        service.recover().unwrap();
+        let record = service.records.get(&key).unwrap().unwrap();
+        assert_eq!(record.reason.as_deref(), Some("interrupted"));
+        assert!(record.ended.is_some());
+        assert_eq!(service.outbox.len(), 1);
+        assert_eq!(service.outbox[0].1.request, 4);
+        assert_eq!(service.outbox[0].1.status, Status::Failed);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn summary_and_explanation_reach_fetch() {
+        for action in [Action::PrSummarize, Action::CiExplain] {
+            let (dir, mut service) = service_fixture();
+            Arc::get_mut(&mut service.loaded).unwrap().config.flight[0]
+                .matches
+                .action = action;
+            let marker = dir.0.join("called");
+            let gh = dir.0.join("gh");
+            fs::write(
+                &gh,
+                format!("#!/bin/sh\n : > '{}'\nexit 1\n", marker.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+            let path = dir.0.as_os_str().to_owned();
+            let env: Environment = Arc::new(move |name| (name == "PATH").then(|| path.clone()));
+            let mut job = Job {
+                key: RunKey::new("desk", 4).unwrap(),
+                index: 0,
+                author: Member {
+                    kind: "helper".into(),
+                    name: "sam".into(),
+                },
+                host: "desk".into(),
+                request: match decode_post(&request_message().body).unwrap().unwrap() {
+                    Post::Request(request) => request,
+                    _ => unreachable!(),
+                },
+            };
+            job.request.action = action;
+            let record = service.records.begin(&job.key, "review", now()).unwrap();
+            assert_eq!(
+                work(
+                    &service.state,
+                    &service.loaded,
+                    &env,
+                    &job,
+                    &record,
+                    &NEVER_STOP
+                )
+                .status,
+                Status::Failed
+            );
+            assert!(marker.exists(), "action did not reach fetch");
+        }
     }
     #[test]
     fn saved_cursor_prunes_only_decided_prefix() {

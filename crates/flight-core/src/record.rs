@@ -39,7 +39,16 @@ impl Records {
             state: state.path().to_owned(),
         }
     }
-    pub fn unfinished(&self) -> Result<Vec<(RunKey, String)>, RunError> {
+    /// Skips damaged records and leaves them in place: begin still refuses the request,
+    /// and started_since still counts it toward the daily limit.
+    pub fn unfinished(&self) -> Result<Vec<(RunKey, RunRecord)>, RunError> {
+        self.scan_unfinished().map(|(records, _)| records)
+    }
+    pub fn damaged_count(&self) -> Result<usize, RunError> {
+        self.scan_unfinished().map(|(_, damaged)| damaged)
+    }
+    fn scan_unfinished(&self) -> Result<(Vec<(RunKey, RunRecord)>, usize), RunError> {
+        let mut damaged = 0;
         let mut unfinished = Vec::new();
         for entry in fs::read_dir(self.state.join("runs"))? {
             let entry = entry?;
@@ -51,12 +60,15 @@ impl Records {
             else {
                 continue;
             };
-            let record = self.get(&key)?.ok_or(RunError("a run record is damaged"))?;
+            let Ok(Some(record)) = self.get(&key) else {
+                damaged += 1;
+                continue;
+            };
             if record.ended.is_none() {
-                unfinished.push((key, record.flight));
+                unfinished.push((key, record));
             }
         }
-        Ok(unfinished)
+        Ok((unfinished, damaged))
     }
     fn path(&self, key: &RunKey) -> PathBuf {
         self.state

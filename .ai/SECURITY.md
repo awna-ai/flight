@@ -165,8 +165,8 @@ details, and the owners will reply with one.
 ## Change log
 
 - 2026-12-03: the serve fix-up bounds scans and stop, keeps accepted claims until decided, closes crashed runs,
-  and limits reply retries. Gap X19 names self-declared local authors, and the supply-chain notes record the
-  client's exact `serde_json` pin.
+  skips damaged run records without changing them, and limits reply retries. Gap X19 names self-declared local
+  authors, and the supply-chain notes record the client's exact `serde_json` pin.
 - 2026-12-03: the serve step adds local-room polling, first-start cursors, claim ordering, one app registration,
   and a pinned Radio client and test daemon. Gap X18 names the limit for rooms not homed together.
 - 2026-12-03: the summary and explanation step adds reply-only actions, bounded checks and failed-step logs, and

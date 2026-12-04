@@ -280,9 +280,9 @@ fn unfinished_only_lists_records_without_an_end() {
     let second = RunKey::new("desk", 2).unwrap();
     let ended = records.begin(&first, "alex", 100).unwrap();
     records.finish(&ended, &ran(RunStatus::Done), 101).unwrap();
-    records.begin(&second, "sam", 100).unwrap();
+    let begun = records.begin(&second, "sam", 100).unwrap();
     fs::write(s.path().join("runs/unrelated.json"), "bad").unwrap();
-    assert_eq!(records.unfinished().unwrap(), vec![(second, "sam".into())]);
+    assert_eq!(records.unfinished().unwrap(), vec![(second, begun)]);
 }
 
 #[test]
@@ -301,4 +301,36 @@ fn interrupted_record_is_failed_and_cannot_be_finished_twice() {
     assert_eq!(ended.signal, None);
     assert!(records.unfinished().unwrap().is_empty());
     assert!(records.interrupt(&begun, 201).is_err());
+}
+
+#[test]
+fn unfinished_skips_damaged_records() {
+    let t = Temp::new();
+    let state = t.state();
+    let records = Records::new(&state);
+    let key = RunKey::new("desk", 1).unwrap();
+    let ended = records.begin(&key, "review", 100).unwrap();
+    records.finish(&ended, &ran(RunStatus::Done), 101).unwrap();
+    let key = RunKey::new("desk", 2).unwrap();
+    records.begin(&key, "review", 100).unwrap();
+    fs::write(
+        state.path().join("runs/r-6465736b-3.json"),
+        b"{\"version\":1,",
+    )
+    .unwrap();
+    let entries = records.unfinished().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, key);
+}
+#[test]
+fn unfinished_skips_only_damaged_record() {
+    let t = Temp::new();
+    let state = t.state();
+    let records = Records::new(&state);
+    fs::write(
+        state.path().join("runs/r-6465736b-3.json"),
+        b"{\"version\":1,",
+    )
+    .unwrap();
+    assert!(records.unfinished().unwrap().is_empty());
 }
