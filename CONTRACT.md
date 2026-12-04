@@ -172,6 +172,24 @@ list has at most 100 entries. Each comment has required `path`, `line`, `side`, 
 `path` is relative, `line` is a positive integer no larger than 2^53 − 1, `side` is
 exactly `LEFT` or `RIGHT`, and `body` is plain text of 1 to 8192 bytes.
 
+## The pr.review action
+
+Before the command runs, the runner fetches the pull request with the person's `gh`, using its own stored sign-in,
+a cleared environment, prompts off and no pager. It writes `pr/title.txt`, `pr/body.md` and `pr/diff.patch` in the
+working folder, each labelled untrusted. The pull request must be open. The head commit is read before and after the
+diff and must not change. It becomes `head_commit`. A diff past its cap is cut at a line boundary and marked truncated.
+
+After the run, each line comment must sit on a line of the fetched diff: a context or added line on the right, or a
+context or deleted line on the left. Other comments move into the body under `Comments on lines outside the diff:`.
+The runner posts one review with event `COMMENT` and the pinned `commit_id`. The review travels on standard input,
+never in an argument.
+
+### Held results
+
+A held result waits in the state folder for at most 7 days. Approve refuses a closed pull request or a moved head.
+A decline after a moved head is answered `declined` with reason `head_moved`; any other decline has no reason.
+An expired result is answered `declined` with reason `expired`. The working folder is deleted on post, decline or expiry.
+
 ## The flight config
 
 `flights.toml` describes the companion's member, rooms and flights. On macOS it lives in

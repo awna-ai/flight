@@ -66,21 +66,7 @@ impl CommandResult {
             }
         }
         if let Some(review) = &self.review {
-            check(
-                review.body.len() <= REVIEW_BODY_MAX_BYTES,
-                "the review is too long",
-            )?;
-            check(is_plain_text(&review.body), "not plain text")?;
-            check(review.comments.len() <= COMMENTS_MAX, "too many items")?;
-            for comment in &review.comments {
-                check(is_relative_path(&comment.path), "not a relative path")?;
-                check(is_json_integer(comment.line), "not a line number")?;
-                check(
-                    (1..=COMMENT_BODY_MAX_BYTES).contains(&comment.body.len()),
-                    "not a comment body",
-                )?;
-                check(is_plain_text(&comment.body), "not plain text")?;
-            }
+            validate_review(review)?;
         }
         Ok(())
     }
@@ -117,4 +103,24 @@ pub fn encode_result(
         "the result is too large",
     )?;
     Ok(bytes)
+}
+
+/// Validate the bounded review shared by command results and held results.
+pub fn validate_review(review: &Review) -> Result<(), ContractError> {
+    check(
+        review.body.len() <= REVIEW_BODY_MAX_BYTES,
+        "the review is too long",
+    )?;
+    check(is_plain_text(&review.body), "not plain text")?;
+    check(review.comments.len() <= COMMENTS_MAX, "too many items")?;
+    for comment in &review.comments {
+        check(is_relative_path(&comment.path), "not a relative path")?;
+        check(is_json_integer(comment.line), "not a line number")?;
+        check(
+            (1..=COMMENT_BODY_MAX_BYTES).contains(&comment.body.len()),
+            "not a comment body",
+        )?;
+        check(is_plain_text(&comment.body), "not plain text")?;
+    }
+    Ok(())
 }

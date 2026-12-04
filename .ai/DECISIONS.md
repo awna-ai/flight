@@ -3,6 +3,15 @@
 The decisions this repo was founded on (2026-12-03). Newer decisions go above them. `SECURITY.md` holds the controls
 each one leads to.
 
+## 2026-12-03: D13. A review is fetched and written with the person's own gh, and pinned
+
+`gh` runs as the command does: its own process group, bounded output and a time limit. Its environment is the fixed
+base plus its config folder names, with prompts, pager, colour and update notices off. No token variable is passed,
+so `gh` uses its stored sign-in. The repository is passed as one `--repo=` argument. The head is read before and after
+the diff; a closed pull request is refused. Line comments are checked against the fetched, possibly cut, diff.
+The review goes on standard input with event `COMMENT` and the pinned commit. Held results live on disk for 7 days;
+approve re-reads the state and head.
+
 ## 2026-12-03: D12. The ready-made commands pass the checked rules, never the person's file, and fence untrusted text with a fresh code
 
 The restricted-mode command's allowlist holds only permission rules, passed as checked JSON rather than a file
