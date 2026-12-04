@@ -283,6 +283,7 @@ fn unfinished_only_lists_records_without_an_end() {
     let begun = records.begin(&second, "sam", 100).unwrap();
     fs::write(s.path().join("runs/unrelated.json"), "bad").unwrap();
     assert_eq!(records.unfinished().unwrap(), vec![(second, begun)]);
+    assert_eq!(records.damaged_count().unwrap(), 0);
 }
 
 #[test]
@@ -321,6 +322,7 @@ fn unfinished_skips_damaged_records() {
     let entries = records.unfinished().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].0, key);
+    assert_eq!(records.damaged_count().unwrap(), 1);
 }
 #[test]
 fn unfinished_skips_only_damaged_record() {
@@ -333,4 +335,5 @@ fn unfinished_skips_only_damaged_record() {
     )
     .unwrap();
     assert!(records.unfinished().unwrap().is_empty());
+    assert_eq!(records.damaged_count().unwrap(), 1);
 }

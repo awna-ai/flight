@@ -40,7 +40,8 @@ impl Records {
         }
     }
     /// Skips damaged records and leaves them in place: begin still refuses the request,
-    /// and started_since still counts it toward the daily limit.
+    /// and started_since still counts it toward the daily limit while the file's
+    /// modification time is inside the window.
     pub fn unfinished(&self) -> Result<Vec<(RunKey, RunRecord)>, RunError> {
         self.scan_unfinished().map(|(records, _)| records)
     }

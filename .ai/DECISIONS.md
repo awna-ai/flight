@@ -9,8 +9,9 @@ The companion keeps an exclusive lock on `serve.lock` for its lifetime, so a sec
 folder is refused. A room without a saved cursor starts at its last sequence number: a first start does not replay
 history. Every room's cursor is saved before a run starts and after a read pass advances it. A run record is checked
 before claiming, so a restart does not run a recorded request again.
-A damaged run record is skipped at startup and left in place, so its request never runs again and it still counts
-toward `per_day`; serve runs all three actions.
+A damaged run record is skipped at startup and left in place. It gets no reply, and its working folder, if any,
+is left in place. Serve also skips a request whose record is damaged, so it never runs again. The damaged record
+still counts toward `per_day` while its file's modification time is inside the window; serve runs all three actions.
 
 A companion posts a claim without a history check and takes its sequence number only from an accepted answer.
 If Radio definitely refuses the claim with `not a member`, the companion registers once and sends it once more.

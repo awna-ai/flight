@@ -963,7 +963,7 @@ impl<'a> Service<'a> {
         };
         let key = RunKey::new(room, msg.seq)?;
         let stem = key.file_stem();
-        if self.seen.contains(&stem) || self.records.get(&key)?.is_some() {
+        if self.seen.contains(&stem) || !matches!(self.records.get(&key), Ok(None)) {
             return Ok(());
         }
         let incoming = Incoming {
@@ -1471,6 +1471,24 @@ match={action="pr.review",room="desk",from=[{host="desk",name="alex"},{host="des
         assert_eq!(service.outbox.front().unwrap().1.status, Status::Failed);
         service.recover().unwrap();
         assert_eq!(service.outbox.len(), 1);
+    }
+
+    #[test]
+    fn message_skips_damaged_record() {
+        let (_dir, mut service) = service_fixture();
+        let path = service.state.path().join("runs/r-6465736b-4.json");
+        let bytes = b"{\"version\":1,";
+        fs::write(&path, bytes).unwrap();
+        let mut request = request_message();
+        request.author.name = "sam".into();
+        assert!(service.message("desk", &request).is_ok());
+        assert!(service.radio.calls.lock().unwrap().is_empty());
+        assert!(service.pending.is_empty());
+        assert!(service.waiting.is_empty());
+        assert!(service.ready.is_none());
+        assert!(service.worker.is_none());
+        assert!(service.outbox.is_empty());
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     #[test]
