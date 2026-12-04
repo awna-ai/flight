@@ -191,6 +191,8 @@ if command -v cargo > /dev/null 2>&1; then
     if [ -f Cargo.toml ]; then
         run cargo fmt --all --check
         run cargo clippy --all-targets --locked -- -D warnings
+        run cargo install --locked --quiet --git https://github.com/awna-ai/radio --rev 09f499a6519ea4c0e92340d861a7ad294849c689 radio --root target/test-radio
+        export FLIGHT_TEST_RADIO="$PWD/target/test-radio/bin/radio"
         run cargo test --locked
     else
         echo 'ci-local: no Cargo.toml yet, skipping the Rust checks'

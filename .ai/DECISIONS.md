@@ -3,6 +3,26 @@
 The decisions this repo was founded on (2026-12-03). Newer decisions go above them. `SECURITY.md` holds the controls
 each one leads to.
 
+## 2026-12-03: D15. One serve per computer, reading local rooms by cursor, claiming before it runs
+
+The companion keeps an exclusive lock on `serve.lock` for its lifetime, so a second serve using the same state
+folder is refused. A room without a saved cursor starts at its last sequence number: a first start does not replay
+history. Every room's cursor is saved before a run starts and after a read pass advances it. A run record is checked
+before claiming, so a restart does not run a recorded request again.
+
+A companion sends each claim directly once, without a history check or retry, and takes its sequence number only
+from an accepted answer. Any other outcome is remembered as lost: the claim may still have applied, so the
+companion posts no reply and runs nothing. It runs only when its claim has the lowest sequence number for that
+request. The room's home supplies the ordering. A companion restarted after claiming but before its run record
+begins re-claims, loses to its own earlier claim, and stays silent; this accepted edge can leave a request unanswered.
+
+One worker runs at a time while polling continues, so admission can answer busy or queue work without starting
+another command. Replies check for their exact body by the companion's member before posting, and check again
+after an uncertain answer before one retry. This rules out duplicate replies from retries, history replay on first
+start, and parallel runs within one companion; network rooms remain refused until requester keys exist. On stop,
+the active run finishes, then pending replies get at most 30 seconds in total. Undelivered replies are lost, while
+run records remain to prevent a restart from running the request again.
+
 ## 2026-12-03: D14. A summary and a CI explanation write only the room reply, and pin the head
 
 `pr.summarize` fetches as `pr.review`. `ci.explain` lists checks with `gh pr checks`: exit 0 or 8 with a JSON array;

@@ -90,7 +90,9 @@ Flight holds no secret. The table names what it touches.
 ## Entry points that take untrusted input
 
 - **Room posts** (`flight/request/1`): any member of a room the companion reads. Schema-checked with unknown fields
-  refused (F5); addressee, requester, parameter and load rules F10 to F13 and F20.
+  refused (F5); addressee, requester, parameter and load rules F10 to F13 and F20. `flight serve` reads only
+  configured local rooms, starts at each room's last sequence number, and acts only on schema-checked requests
+  addressed to its member.
 - **Fetched content:** pull request text, diffs and CI logs, written by anyone who can open a pull request or push to
   one. Bounded (F5), labelled (F7), fenced by the ready-made commands (F8), and never executed (F18).
 - **The command's `result.json`:** model output, untrusted. Bounded and schema-checked (F5); line comments checked
@@ -102,7 +104,7 @@ Flight holds no secret. The table names what it touches.
 
 | Service | Direction | Auth method | Scope of the credential | Failure mode if it lies |
 | --- | --- | --- | --- | --- |
-| Radio (local socket) | both | none: same-user socket | the rooms the companion's member reads and posts in | a forged author name in a network room; F11 keeps network rooms out until requester keys are checked |
+| Radio (local socket) | both | none: same-user socket | the rooms the companion's member reads and posts in; registers one app, `flight`, with one member | a forged author name in a network room; F11 keeps network rooms out until requester keys are checked |
 | GitHub, through `gh` | out | the person's own `gh` sign-in | whatever the person's sign-in can do; Flight only reads a pull request, its diff, its checks and failed Actions logs, and posts one review | a wrong diff or head: F14's pinned head and diff check, `approve`'s head check |
 | The person's command | out | the person's own | the person's own | a malformed or oversized result fails the run (F5); a custom command is outside the floor (gap X2) |
 
@@ -126,6 +128,8 @@ Flight holds no secret. The table names what it touches.
 - Known limits of both scans: they read bytes, so text inside a compressed or UTF-16 file isn't seen; the term check
   leaves out the author, committer and tagger lines of the history.
 - `Cargo.lock` is committed and every build uses `--locked`. Git dependencies are pinned to a commit.
+- `radio-client` is a git dependency pinned to commit `09f499a6519ea4c0e92340d861a7ad294849c689`. The gate builds
+  the test-only Radio daemon from the same commit into `target/test-radio`, never into the host's install folders.
 - Every package is `publish = false`.
 
 ## Known gaps and accepted risks
@@ -149,6 +153,7 @@ Flight holds no secret. The table names what it touches.
 | X15 | **A review post that fails late, or a held item that cannot be removed after its review was posted, may lead a second approve to post a second review.** If `gh api` times out or fails after GitHub accepted the review, or removing the held item fails, the item stays held. | GitHub's create-review call takes no idempotency key; the person sees the first review on the pull request. | The companion step, which can list the pull request's reviews for the pinned commit before posting again. |
 | X16 | **Each `gh` call has its own 120-second limit outside the run's time limit.** A `pr.review` or `pr.summarize` fetch makes up to three calls (six minutes) and a `ci.explain` fetch up to thirteen (twenty-six minutes). | A slow GitHub is not the command's time. | The companion step, which may cap the whole fetch. |
 | X17 | **A CI log can hold what a workflow printed, a secret GitHub didn't mask included.** It reaches the person's command, and through the model maybe the summary. | Flight can't tell a secret in a log from other text, and the log is what the action explains; held by default (F9) puts the person between the summary and the room. | never |
+| X18 | **Claims depend on one room home ordering the posts.** Two companions of one person reading rooms not homed together cannot agree on a claim order. | Network rooms are not taken yet. | Requester keys exist and network-room admission is designed. |
 
 ## Who to tell
 
@@ -157,6 +162,8 @@ details, and the owners will reply with one.
 
 ## Change log
 
+- 2026-12-03: the serve step adds local-room polling, first-start cursors, claim ordering, one app registration,
+  and a pinned Radio client and test daemon. Gap X18 names the limit for rooms not homed together.
 - 2026-12-03: the summary and explanation step adds reply-only actions, bounded checks and failed-step logs, and
   pinned held replies. Gap X17 records secrets in CI logs. Each log is tied to the pinned head, and gh's run-log
   download is removed.

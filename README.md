@@ -11,6 +11,9 @@ allowlist, runs your command in a fresh working folder, and posts the result or 
 
 ## How it works
 
+`flight serve` runs the companion using your configured flights and local rooms. Start Radio first; the companion
+needs its local daemon running to read requests and post replies.
+
 - **Your command does the work.** A flight's `command` is an argv you choose. Flight starts it with a cleared
   environment, hands it `task.json` on standard input, and reads one `result.json` from standard output. How your
   command signs in to whatever it uses is up to you. Flight never asks for, stores or reads a token.

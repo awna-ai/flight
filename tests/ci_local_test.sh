@@ -341,6 +341,9 @@ printf '%s\n' "$0 $*" >> "$STUB_CALLS"
 if [ "${1:-}" = stdin ]; then
     cat > /dev/null
 fi
+if [ "${1:-}" = test ] && [ "${FLIGHT_TEST_RADIO:-}" != "$PWD/target/test-radio/bin/radio" ]; then
+    exit 1
+fi
 exit 0
 STUB
 done
@@ -401,6 +404,25 @@ STUB_UNAME=Linux FLIGHT_STRICT=1 gate --list
 [ ! -s "$tmp/calls" ] || fail 'listing: a stand-in ran'
 STUB_UNAME=Linux gate --bad
 [ "$status" -eq 2 ] || fail "bad flag: expected exit 2, got $status"
+
+# The Rust gate builds its test daemon before running tests and exports its path.
+only
+: > Cargo.toml
+STUB_UNAME=Linux gate --list
+[ "$status" -eq 0 ] || fail "Rust listing: expected exit 0, got $status"
+[ ! -s "$tmp/calls" ] || fail 'Rust listing: a stand-in ran'
+install='cargo install --locked --quiet --git https://github.com/awna-ai/radio --rev 09f499a6519ea4c0e92340d861a7ad294849c689 radio --root target/test-radio'
+grep -F -x -q "$install" "$tmp/out" || fail 'Rust listing: no pinned test daemon build'
+awk -v install="$install" '
+    $0 == install { built = 1 }
+    $0 == "cargo test --locked" { if (!built) exit 1; tested = 1 }
+    END { if (!tested) exit 1 }
+' "$tmp/out" || fail 'Rust listing: test daemon build must precede tests'
+STUB_UNAME=Linux gate
+[ "$status" -eq 0 ] || fail "Rust gate: expected exit 0, got $status"
+grep -F -q "$install" "$tmp/calls" || fail 'Rust gate: test daemon build did not run'
+grep -F -q 'cargo test --locked' "$tmp/calls" || fail 'Rust gate: tests did not run'
+rm Cargo.toml
 
 # No HOME and no configured list is a normal missing-list result.
 status=0
