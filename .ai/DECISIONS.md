@@ -7,7 +7,9 @@ each one leads to.
 
 `pr.summarize` fetches as `pr.review`. `ci.explain` lists checks with `gh pr checks`: exit 0 or 8 with a JSON array;
 anything else fails the fetch. It fetches failed-step logs only for failed Actions runs of the same repository on
-github.com, at most 5, each once, bounded. Other failed checks are named by link. The head is read before and after.
+github.com, at most 5, each once, bounded. A run's log is fetched only when its `headSha` is the pinned head.
+The run-log download goes to a private cache folder removed before the command runs. Other failed checks are named
+by link. The head is read before and after.
 Both hold their reply by default and pin the head, so approve refuses a closed pull request or a moved head.
 Neither writes to GitHub.
 

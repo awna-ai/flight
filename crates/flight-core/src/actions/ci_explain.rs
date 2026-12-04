@@ -11,7 +11,7 @@ use crate::{
     run::{RunKey, Workdir},
 };
 use serde::Serialize;
-use std::{fs, os::unix::fs::DirBuilderExt};
+use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
 pub const CHECKS_FILE: &str = "ci/checks.json";
 pub const CI_LOGS_MAX: usize = 5;
 pub const CHECK_TEXT_MAX_BYTES: usize = 256;
@@ -79,7 +79,7 @@ fn entries(bytes: &[u8], repo: &str) -> Result<Vec<Check>, ActionError> {
             state: bounded("state"),
             bucket: bounded("bucket"),
             link: is_link(text("link")).then(|| text("link").to_owned()),
-            actions_run: if text("bucket") == "fail" {
+            actions_run: if text("bucket") == "fail" && is_link(text("link")) {
                 actions_run_id(repo, text("link"))
             } else {
                 None
@@ -89,6 +89,44 @@ fn entries(bytes: &[u8], repo: &str) -> Result<Vec<Check>, ActionError> {
     }
     entries.sort_by_key(|entry| entry.bucket != "fail");
     Ok(entries)
+}
+struct LogCache(PathBuf);
+impl Drop for LogCache {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn checks_bytes(entries: &[Check]) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut lengths = entries
+        .iter()
+        .map(|entry| serde_json::to_vec(entry).map(|bytes| bytes.len()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut count = entries.len();
+    let mut size = 2 + lengths.iter().sum::<usize>() + count.saturating_sub(1);
+    let mut truncated = false;
+    for has_log in [false, true] {
+        for (entry, length) in entries.iter().zip(&mut lengths).rev() {
+            if size <= FETCHED_CHECKS_MAX_BYTES {
+                break;
+            }
+            if *length != 0 && entry.log.is_some() == has_log {
+                size -= *length + usize::from(count > 1);
+                count -= 1;
+                *length = 0;
+                truncated = true;
+            }
+        }
+    }
+    let kept = entries
+        .iter()
+        .zip(lengths)
+        .filter_map(|(entry, length)| (length != 0).then_some(entry))
+        .collect::<Vec<_>>();
+    let bytes = serde_json::to_vec(&kept)?;
+    if bytes.len() > FETCHED_CHECKS_MAX_BYTES {
+        return Err(std::io::Error::other("the fetch could not be stored"));
+    }
+    Ok((bytes, truncated))
 }
 pub fn fetch(
     gh: &Gh,
@@ -121,6 +159,7 @@ pub fn fetch(
     let mut entries = entries(&output.output, &params.repo)?;
     let mut seen = Vec::new();
     let mut logs = Vec::new();
+    let mut cache = None;
     for entry in &entries {
         let Some(id) = entry.actions_run else {
             continue;
@@ -129,10 +168,45 @@ pub fn fetch(
             continue;
         }
         seen.push(id);
-        let output = gh.call(
-            &["run", "view", &id.to_string(), &repo, "--log-failed"],
+        let id_text = id.to_string();
+        let Ok(output) = gh.call(
+            &["run", "view", &id_text, &repo, "--json", "headSha"],
+            Vec::new(),
+            GH_JSON_MAX_BYTES,
+        ) else {
+            continue;
+        };
+        if output.stop.is_some() || output.exit_code != Some(0) {
+            continue;
+        }
+        let run: serde_json::Value = match serde_json::from_slice(&output.output) {
+            Ok(run) => run,
+            Err(_) => continue,
+        };
+        if run
+            .as_object()
+            .and_then(|run| run.get("headSha"))
+            .and_then(serde_json::Value::as_str)
+            != Some(head.as_str())
+        {
+            continue;
+        }
+        if cache.is_none() {
+            let path = workdir.path().join(".cache");
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .map_err(|_| ActionError("the fetch could not be stored"))?;
+            cache = Some(LogCache(path));
+        }
+        let cache = cache
+            .as_ref()
+            .ok_or(ActionError("the fetch could not be stored"))?;
+        let output = gh.call_with_cache(
+            &["run", "view", &id_text, &repo, "--log-failed"],
             Vec::new(),
             FETCHED_LOG_MAX_BYTES,
+            &cache.0,
         )?;
         let (bytes, truncated) = match output.stop {
             Some(Stop::TooMuchOutput) => (cut_at_line(&output.output, FETCHED_LOG_MAX_BYTES), true),
@@ -153,7 +227,7 @@ pub fn fetch(
     if next != head || state != "OPEN" {
         return Err(ActionError("the head moved during the fetch"));
     }
-    let mut store = || -> std::io::Result<Vec<FetchedItem>> {
+    let store = || -> std::io::Result<Vec<FetchedItem>> {
         fs::DirBuilder::new()
             .mode(0o700)
             .create(workdir.path().join("ci"))?;
@@ -169,17 +243,7 @@ pub fn fetch(
                 written_by: "the pull request's CI run".into(),
             });
         }
-        let mut bytes = serde_json::to_vec(&entries)?;
-        let mut truncated = false;
-        while bytes.len() > FETCHED_CHECKS_MAX_BYTES {
-            let index = entries
-                .iter()
-                .rposition(|entry| entry.log.is_none())
-                .ok_or_else(|| std::io::Error::other("the fetch could not be stored"))?;
-            entries.remove(index);
-            truncated = true;
-            bytes = serde_json::to_vec(&entries)?;
-        }
+        let (bytes, truncated) = checks_bytes(&entries)?;
         write_new(&workdir.path().join(CHECKS_FILE), &bytes)?;
         items.insert(
             0,

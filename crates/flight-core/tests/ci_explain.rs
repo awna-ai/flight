@@ -56,7 +56,16 @@ printf '\n' >> "$base/calls"
 case "$first/$1" in
 pr/view) file=head; [ "$n" != 1 ] || file=view;;
 pr/checks) file=checks;;
-*) file=log-$2;;
+run/view) case "$*" in
+*--json*) file=run-$2
+[ -f "$base/$file.json" ] || printf '%s' '{{"headSha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' > "$base/$file.json";;
+*) file=log-$2
+if [ -n "$XDG_CACHE_HOME" ]; then
+    mkdir -p "$XDG_CACHE_HOME/gh"
+    printf 'download' > "$XDG_CACHE_HOME/gh/run-log-$2-1.zip"
+    (stat -c '%a' "$XDG_CACHE_HOME" 2>/dev/null || stat -f '%Lp' "$XDG_CACHE_HOME") > "$base/cache-mode"
+fi;;
+esac;;
 esac
 case "$file" in log-*) cat "$base/$file";; *) cat "$base/$file.json";; esac
 [ ! -f "$base/exit-$file" ] || exit $(cat "$base/exit-$file")
@@ -199,7 +208,7 @@ fn fetch_checks_logs_argv_environment_apply() {
     let calls = fs::read_to_string(f.0.join("calls")).unwrap();
     assert_eq!(
         calls,
-        "pr\tview\t42\t--repo=example/widgets\t--json\theadRefOid,state\npr\tchecks\t42\t--repo=example/widgets\t--json\tbucket,link,name,state,workflow\nrun\tview\t1\t--repo=example/widgets\t--log-failed\npr\tview\t42\t--repo=example/widgets\t--json\theadRefOid,state\n"
+        "pr\tview\t42\t--repo=example/widgets\t--json\theadRefOid,state\npr\tchecks\t42\t--repo=example/widgets\t--json\tbucket,link,name,state,workflow\nrun\tview\t1\t--repo=example/widgets\t--json\theadSha\nrun\tview\t1\t--repo=example/widgets\t--log-failed\npr\tview\t42\t--repo=example/widgets\t--json\theadRefOid,state\n"
     );
     let entries: serde_json::Value =
         serde_json::from_slice(&fs::read(work.path().join(CHECKS_FILE)).unwrap()).unwrap();
@@ -225,7 +234,18 @@ fn fetch_checks_logs_argv_environment_apply() {
     }
     assert_eq!(got.items[0].written_by, "the pull request's checks");
     assert_eq!(got.items[1].written_by, "the pull request's CI run");
-    for n in 1..=4 {
+    assert!(!work.path().join(".cache").exists());
+    assert_eq!(
+        fs::read_to_string(f.0.join("cache-mode")).unwrap().trim(),
+        "700"
+    );
+    let log_env = fs::read_to_string(f.0.join("env-4")).unwrap();
+    assert!(
+        log_env
+            .lines()
+            .any(|line| line == format!("XDG_CACHE_HOME={}", work.path().join(".cache").display()))
+    );
+    for n in 1..=5 {
         let text = fs::read_to_string(f.0.join(format!("env-{n}"))).unwrap();
         for name in [
             "GH_TOKEN",
@@ -318,6 +338,14 @@ fn fetch_bounds_failures_and_head() {
         let got = fetch(&gh, &flight, &task.params, &work);
         if let Some(expected) = expected {
             assert_eq!(got.err().unwrap().phrase(), expected);
+            if case == 7 {
+                assert!(!work.path().join(".cache").exists());
+                assert!(
+                    fs::read_to_string(f.0.join("env-4"))
+                        .unwrap()
+                        .contains("XDG_CACHE_HOME=")
+                );
+            }
             if case == 8 {
                 assert!(!f.0.join("calls").exists());
             }
@@ -333,7 +361,10 @@ fn fetch_bounds_failures_and_head() {
         let got = got.unwrap();
         let calls = fs::read_to_string(f.0.join("calls")).unwrap();
         assert_eq!(
-            calls.lines().filter(|l| l.starts_with("run\t")).count(),
+            calls
+                .lines()
+                .filter(|l| l.ends_with("--log-failed"))
+                .count(),
             CI_LOGS_MAX
         );
         let bytes = fs::read(work.path().join(CHECKS_FILE)).unwrap();
@@ -420,4 +451,138 @@ fn reply_modes_and_refusals() {
             }
         }
     }
+}
+
+#[test]
+fn run_head_must_match() {
+    for (json, exit) in [
+        (serde_json::json!({"headSha":"b".repeat(40)}), "0"),
+        (serde_json::json!({"headSha":HEAD}), "1"),
+        (serde_json::json!({"headSha":17}), "0"),
+        (serde_json::json!([HEAD]), "0"),
+        (serde_json::json!({}), "0"),
+    ] {
+        let f = Folder::new();
+        let env = setup(&f);
+        let source = |n: &str| env.get(n).cloned();
+        let gh = Gh::new(&source, flight_core::gh::GH_TIME_LIMIT);
+        let (flight, task, work, _) = objects(&f);
+        fs::write(
+            f.0.join("checks.json"),
+            serde_json::to_vec(&vec![check("fail", "example/widgets", 1)]).unwrap(),
+        )
+        .unwrap();
+        fs::write(f.0.join("run-1.json"), json.to_string()).unwrap();
+        fs::write(f.0.join("exit-run-1"), exit).unwrap();
+        fs::write(f.0.join("log-1"), "failed\n").unwrap();
+        let got = fetch(&gh, &flight, &task.params, &work).unwrap();
+        let calls = fs::read_to_string(f.0.join("calls")).unwrap();
+        assert!(
+            !calls.contains("--log-failed"),
+            "a different or unreadable run head must skip its log"
+        );
+        let entries: serde_json::Value =
+            serde_json::from_slice(&fs::read(work.path().join(CHECKS_FILE)).unwrap()).unwrap();
+        assert_eq!(entries[0]["actions_run"], 1);
+        assert!(entries[0]["log"].is_null());
+        assert_eq!(got.items.len(), 1);
+        assert!(!work.path().join(".cache").exists());
+    }
+}
+#[test]
+fn unusable_link_has_no_run() {
+    let f = Folder::new();
+    let env = setup(&f);
+    let source = |n: &str| env.get(n).cloned();
+    let gh = Gh::new(&source, flight_core::gh::GH_TIME_LIMIT);
+    let (flight, task, work, _) = objects(&f);
+    let mut c = check("fail", "example/widgets", 1);
+    c["link"] = format!(
+        "https://github.com/example/widgets/actions/runs/1/{}",
+        "x".repeat(512)
+    )
+    .into();
+    fs::write(
+        f.0.join("checks.json"),
+        serde_json::to_vec(&vec![c]).unwrap(),
+    )
+    .unwrap();
+    fetch(&gh, &flight, &task.params, &work).unwrap();
+    let entries: serde_json::Value =
+        serde_json::from_slice(&fs::read(work.path().join(CHECKS_FILE)).unwrap()).unwrap();
+    assert!(
+        entries[0]["actions_run"].is_null(),
+        "an unusable link must have no run"
+    );
+    assert!(entries[0]["log"].is_null());
+    assert!(
+        !fs::read_to_string(f.0.join("calls"))
+            .unwrap()
+            .contains("run\tview")
+    );
+    assert!(!work.path().join(".cache").exists());
+}
+#[test]
+fn logged_entries_over_cap_keep_all_log_items() {
+    let f = Folder::new();
+    let env = setup(&f);
+    let source = |n: &str| env.get(n).cloned();
+    let gh = Gh::new(&source, flight_core::gh::GH_TIME_LIMIT);
+    let (flight, task, work, _) = objects(&f);
+    let mut checks = Vec::new();
+    for id in 1..=5 {
+        fs::write(f.0.join(format!("log-{id}")), "failed\n").unwrap();
+        for _ in 0..100 {
+            let mut c = check("fail", "example/widgets", id);
+            c["name"] = "n".repeat(256).into();
+            c["workflow"] = "w".repeat(256).into();
+            checks.push(c);
+        }
+    }
+    fs::write(
+        f.0.join("checks.json"),
+        serde_json::to_vec(&checks).unwrap(),
+    )
+    .unwrap();
+    let got = fetch(&gh, &flight, &task.params, &work).expect("logged entries must be trimmed too");
+    let bytes = fs::read(work.path().join(CHECKS_FILE)).unwrap();
+    assert!(bytes.len() <= FETCHED_CHECKS_MAX_BYTES);
+    assert!(got.items[0].truncated);
+    assert_eq!(got.items.len(), CI_LOGS_MAX + 1);
+    for id in 1..=5 {
+        assert!(
+            got.items
+                .iter()
+                .any(|item| item.path == format!("ci/run-{id}.log"))
+        );
+    }
+}
+#[test]
+fn held_explanation_approval_reads_only_head() {
+    let f = Folder::new();
+    let env = setup(&f);
+    let source = |n: &str| env.get(n).cloned();
+    let gh = Gh::new(&source, flight_core::gh::GH_TIME_LIMIT);
+    let (mut flight, task, work, held) = objects(&f);
+    flight.post = PostMode::Held;
+    let got = fetch(&gh, &flight, &task.params, &work).unwrap();
+    let key = RunKey::new("desk", 7).unwrap();
+    let path = work.path().to_owned();
+    let mut result: CommandResult = fixture("16-review-result.json");
+    result.review = None;
+    finish(&flight, &key, &got, &result, work, &held, 10).unwrap();
+    fs::write(f.0.join("calls"), "").unwrap();
+    let flight_core::held::Approval::Posted(post) =
+        flight_core::held::approve(&gh, &held, &key, 11).unwrap()
+    else {
+        panic!("expected posted reply")
+    };
+    assert_eq!(post.summary, Some(result.summary));
+    assert_eq!(post.link, None);
+    assert!(!path.exists());
+    assert!(held.get(&key).unwrap().is_none());
+    assert_eq!(
+        fs::read_to_string(f.0.join("calls")).unwrap(),
+        "pr\tview\t42\t--repo=example/widgets\t--json\theadRefOid,state\n"
+    );
 }

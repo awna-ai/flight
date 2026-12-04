@@ -1,6 +1,7 @@
 use crate::{actions::ActionError, process};
 use std::{
     ffi::OsString,
+    path::Path,
     process::Command,
     time::{Duration, Instant},
 };
@@ -19,11 +20,29 @@ impl<'a> Gh<'a> {
     pub fn new(env: &'a dyn Fn(&str) -> Option<OsString>, limit: Duration) -> Self {
         Self { env, limit }
     }
+    pub(crate) fn call_with_cache(
+        &self,
+        args: &[&str],
+        input: Vec<u8>,
+        max_output: usize,
+        cache: &Path,
+    ) -> Result<GhOutput, ActionError> {
+        self.call_inner(args, input, max_output, Some(cache))
+    }
     pub(crate) fn call(
         &self,
         args: &[&str],
         input: Vec<u8>,
         max_output: usize,
+    ) -> Result<GhOutput, ActionError> {
+        self.call_inner(args, input, max_output, None)
+    }
+    fn call_inner(
+        &self,
+        args: &[&str],
+        input: Vec<u8>,
+        max_output: usize,
+        cache: Option<&Path>,
     ) -> Result<GhOutput, ActionError> {
         let mut command = Command::new("gh");
         command.args(args).env_clear().current_dir("/");
@@ -46,6 +65,9 @@ impl<'a> Gh<'a> {
             if let Some(value) = (self.env)(name) {
                 command.env(name, value);
             }
+        }
+        if let Some(cache) = cache {
+            command.env("XDG_CACHE_HOME", cache);
         }
         for (name, value) in [
             ("GH_PROMPT_DISABLED", "1"),
@@ -158,6 +180,30 @@ mod tests {
             .unwrap();
         assert_eq!(output.stop, Some(process::Stop::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(2));
+        fs::remove_dir_all(folder).unwrap();
+    }
+    #[test]
+    fn cache_is_explicit_and_plain_call_clears_it() {
+        let folder = std::env::temp_dir().join(format!("flight-gh-cache-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let script = folder.join("gh");
+        fs::write(&script, "#!/bin/sh\n/usr/bin/env\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let env = |name: &str| match name {
+            "PATH" => Some(folder.as_os_str().into()),
+            "XDG_CACHE_HOME" => Some("inherited".into()),
+            _ => None,
+        };
+        let gh = Gh::new(&env, Duration::from_secs(2));
+        let output = gh.call_with_cache(&[], Vec::new(), 8192, &folder).unwrap();
+        let text = String::from_utf8(output.output).unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line == format!("XDG_CACHE_HOME={}", folder.display()))
+        );
+        let output = gh.call(&[], Vec::new(), 8192).unwrap();
+        let text = String::from_utf8(output.output).unwrap();
+        assert!(!text.lines().any(|line| line.starts_with("XDG_CACHE_HOME=")));
         fs::remove_dir_all(folder).unwrap();
     }
     #[test]

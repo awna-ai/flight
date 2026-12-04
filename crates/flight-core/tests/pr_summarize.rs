@@ -131,6 +131,28 @@ fn summary_fetch() {
     got.apply(&mut task);
     encode_task(&task).unwrap();
     assert_eq!(got.head_commit, HEAD);
+    assert_eq!(
+        fs::read_to_string(f.0.join("calls")).unwrap(),
+        "pr\tview\t42\t--repo=example/widgets\t--json\tbaseRefOid,body,headRefOid,state,title\napi\t-H\tAccept: application/vnd.github.diff\trepos/example/widgets/compare/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb...aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\npr\tview\t42\t--repo=example/widgets\t--json\theadRefOid,state\n"
+    );
+    for n in 1..=3 {
+        let text = fs::read_to_string(f.0.join(format!("env-{n}"))).unwrap();
+        for name in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_HOST",
+            "GH_REPO",
+            "PAGER",
+            "FLIGHT_TEST_UNLISTED",
+        ] {
+            assert!(
+                !text
+                    .lines()
+                    .any(|line| line.split_once('=').unwrap().0 == name)
+            );
+        }
+    }
+
     for (path, text) in [
         ("pr/title.txt", "Title"),
         ("pr/body.md", "Body"),

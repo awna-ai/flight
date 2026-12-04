@@ -199,14 +199,17 @@ The runner fetches as for `pr.review` and writes nothing to GitHub. The room rep
 ## The ci.explain action
 
 The runner reads the head, lists the pull request's checks with the person's `gh`, and fetches the failed-step log
-of each failed GitHub Actions run of the same repository. It fetches at most 5 runs, each once. Each log is at most
+of each failed GitHub Actions run of the same repository only when its head commit is the pinned head.
+It tries at most 5 runs, each once. Each log is at most
 `FETCHED_LOG_MAX_BYTES`, cut at a line boundary and marked truncated. Other failed checks are named by their link
 only. The runner reads the head again. A moved head or a closed pull request is refused.
+The download of each run log goes to a private cache folder in the working folder, removed before the command runs.
 
 The runner writes `ci/checks.json` and `ci/run-<id>.log`, each labelled untrusted. The checks file is an array with
 fields `name`, `workflow`, `state`, `bucket` (each at most 256 bytes), `link` or null, `actions_run` or null, and
 `log` (the relative path of the fetched log) or null. Failed checks come first. Past `FETCHED_CHECKS_MAX_BYTES`,
-entries without a log are dropped from the end and the item is marked truncated. A log that cannot be fetched
+entries without a log are dropped from the end first, then entries with a log. Any drop marks the item truncated.
+A log that cannot be fetched
 leaves `log` null. The action writes nothing to GitHub. The room reply is the explanation.
 
 ## The flight config
