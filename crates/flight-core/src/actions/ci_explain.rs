@@ -90,10 +90,17 @@ fn entries(bytes: &[u8], repo: &str) -> Result<Vec<Check>, ActionError> {
     entries.sort_by_key(|entry| entry.bucket != "fail");
     Ok(entries)
 }
-struct LogCache(PathBuf);
+struct LogCache(Option<PathBuf>);
+impl LogCache {
+    fn remove(mut self) -> std::io::Result<()> {
+        self.0.take().map_or(Ok(()), fs::remove_dir_all)
+    }
+}
 impl Drop for LogCache {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_dir_all(path);
+        }
     }
 }
 fn checks_bytes(entries: &[Check]) -> std::io::Result<(Vec<u8>, bool)> {
@@ -197,7 +204,7 @@ pub fn fetch(
                 .mode(0o700)
                 .create(&path)
                 .map_err(|_| ActionError("the fetch could not be stored"))?;
-            cache = Some(LogCache(path));
+            cache = Some(LogCache(Some(path)));
         }
         let cache = cache
             .as_ref()
@@ -206,7 +213,10 @@ pub fn fetch(
             &["run", "view", &id_text, &repo, "--log-failed"],
             Vec::new(),
             FETCHED_LOG_MAX_BYTES,
-            &cache.0,
+            cache
+                .0
+                .as_deref()
+                .ok_or(ActionError("the fetch could not be stored"))?,
         )?;
         let (bytes, truncated) = match output.stop {
             Some(Stop::TooMuchOutput) => (cut_at_line(&output.output, FETCHED_LOG_MAX_BYTES), true),
@@ -222,6 +232,16 @@ pub fn fetch(
         {
             entry.log = Some(path.clone());
         }
+    }
+    if let Some(cache) = cache.take() {
+        cache
+            .remove()
+            .map_err(|_| ActionError("the fetch could not be stored"))?;
+    }
+    if !matches!(fs::symlink_metadata(workdir.path().join(".cache")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(ActionError("the fetch could not be stored"));
     }
     let (next, state) = read_head(gh, &params.repo, params.pr)?;
     if next != head || state != "OPEN" {

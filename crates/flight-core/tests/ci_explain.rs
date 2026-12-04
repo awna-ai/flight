@@ -11,18 +11,21 @@ use std::{
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Folder(PathBuf);
 impl Folder {
     fn new() -> Self {
         let p = std::env::temp_dir().join(format!(
-            "flight-review-{}-{}",
+            "flight-review-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&p).unwrap();
         Self(p)
@@ -63,6 +66,7 @@ run/view) case "$*" in
 if [ -n "$XDG_CACHE_HOME" ]; then
     mkdir -p "$XDG_CACHE_HOME/gh"
     printf 'download' > "$XDG_CACHE_HOME/gh/run-log-$2-1.zip"
+    [ ! -f "$base/keep-cache" ] || chmod 500 "$XDG_CACHE_HOME/gh"
     (stat -c '%a' "$XDG_CACHE_HOME" 2>/dev/null || stat -f '%Lp' "$XDG_CACHE_HOME") > "$base/cache-mode"
 fi;;
 esac;;
@@ -556,6 +560,82 @@ fn logged_entries_over_cap_keep_all_log_items() {
                 .any(|item| item.path == format!("ci/run-{id}.log"))
         );
     }
+}
+#[test]
+fn unlogged_entries_are_trimmed_before_logged_entries() {
+    let f = Folder::new();
+    let env = setup(&f);
+    let source = |n: &str| env.get(n).cloned();
+    let gh = Gh::new(&source, flight_core::gh::GH_TIME_LIMIT);
+    let (flight, task, work, _) = objects(&f);
+    let mut checks = vec![serde_json::json!({
+        "name": "unlogged", "bucket": "fail", "link": "https://example.test/status"
+    })];
+    for id in 1..=5 {
+        fs::write(f.0.join(format!("log-{id}")), "failed\n").unwrap();
+        for index in 0..100 {
+            let mut c = check("fail", "example/widgets", id);
+            c["name"] = format!("{id}-{index:02}{}", "n".repeat(252)).into();
+            c["workflow"] = "w".repeat(256).into();
+            checks.push(c);
+        }
+    }
+    fs::write(
+        f.0.join("checks.json"),
+        serde_json::to_vec(&checks).unwrap(),
+    )
+    .unwrap();
+    let got = fetch(&gh, &flight, &task.params, &work).unwrap();
+    let bytes = fs::read(work.path().join(CHECKS_FILE)).unwrap();
+    let entries: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    assert!(got.items[0].truncated);
+    assert!(bytes.len() <= FETCHED_CHECKS_MAX_BYTES);
+    assert!(
+        entries.iter().all(|entry| entry["name"] != "unlogged"),
+        "the unlogged entry must be dropped before any logged entry"
+    );
+    for (entry, original) in entries.iter().zip(&checks[1..]) {
+        assert_eq!(entry["name"], original["name"]);
+        assert!(!entry["log"].is_null());
+    }
+    // Every logged entry that fits must survive, in its original order.
+    assert!(entries.len() < checks.len() - 1);
+    let mut next = entries.last().unwrap().clone();
+    next["name"] = checks[entries.len() + 1]["name"].clone();
+    assert!(bytes.len() + 1 + serde_json::to_vec(&next).unwrap().len() > FETCHED_CHECKS_MAX_BYTES);
+}
+#[test]
+fn cache_removal_failure_refuses_fetch() {
+    let f = Folder::new();
+    let env = setup(&f);
+    let source = |n: &str| env.get(n).cloned();
+    let gh = Gh::new(&source, flight_core::gh::GH_TIME_LIMIT);
+    let (flight, task, work, _) = objects(&f);
+    fs::write(
+        f.0.join("checks.json"),
+        serde_json::to_vec(&vec![check("fail", "example/widgets", 1)]).unwrap(),
+    )
+    .unwrap();
+    fs::write(f.0.join("log-1"), "failed\n").unwrap();
+    fs::write(f.0.join("keep-cache"), "").unwrap();
+    let got = fetch(&gh, &flight, &task.params, &work);
+    let cache = work.path().join(".cache/gh");
+    let survived = cache.join("run-log-1-1.zip").is_file();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(survived, "the cache must resist removal");
+    assert_eq!(
+        got.err().map(|error| error.phrase()),
+        Some("the fetch could not be stored")
+    );
+    assert!(
+        !fs::read_to_string(f.0.join("calls"))
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .starts_with("pr\tview")
+    );
+    assert!(!work.path().join("ci").exists());
 }
 #[test]
 fn held_explanation_approval_reads_only_head() {

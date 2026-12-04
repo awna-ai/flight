@@ -209,6 +209,8 @@ The runner writes `ci/checks.json` and `ci/run-<id>.log`, each labelled untruste
 fields `name`, `workflow`, `state`, `bucket` (each at most 256 bytes), `link` or null, `actions_run` or null, and
 `log` (the relative path of the fetched log) or null. Failed checks come first. Past `FETCHED_CHECKS_MAX_BYTES`,
 entries without a log are dropped from the end first, then entries with a log. Any drop marks the item truncated.
+A log whose entries were dropped is still written and listed as a fetched item.
+A fetch whose cache folder cannot be removed is refused.
 A log that cannot be fetched
 leaves `log` null. The action writes nothing to GitHub. The room reply is the explanation.
 

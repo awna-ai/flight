@@ -12,18 +12,21 @@ use std::{
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Folder(PathBuf);
 impl Folder {
     fn new() -> Self {
         let p = std::env::temp_dir().join(format!(
-            "flight-review-{}-{}",
+            "flight-review-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&p).unwrap();
         Self(p)
