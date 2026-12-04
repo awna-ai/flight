@@ -215,7 +215,8 @@ fn validate(item: &HeldItem) -> Option<RunKey> {
             .review
             .as_ref()
             .is_some_and(|r| contract::validate_review(r).is_err())
-        || item.action == Action::PrReview && (item.review.is_none() || item.head_commit.is_none())
+        || item.head_commit.is_none()
+        || (item.action == Action::PrReview) != item.review.is_some()
     {
         return None;
     }

@@ -1,7 +1,10 @@
 //! Actions performed with the person's tools.
 use std::fmt;
 
+pub mod ci_explain;
 pub mod pr_review;
+pub mod pr_summarize;
+mod reply;
 
 /// A fixed phrase that never contains input text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

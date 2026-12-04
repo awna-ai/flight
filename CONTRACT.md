@@ -187,9 +187,27 @@ never in an argument.
 
 ### Held results
 
+Every held result pins the head commit. A held summary or explanation posts only its room reply when approved.
 A held result waits in the state folder for at most 7 days. Approve refuses a closed pull request or a moved head.
 A decline after a moved head is answered `declined` with reason `head_moved`; any other decline has no reason.
 An expired result is answered `declined` with reason `expired`. The working folder is deleted on post, decline or expiry.
+
+## The pr.summarize action
+
+The runner fetches as for `pr.review` and writes nothing to GitHub. The room reply is the summary.
+
+## The ci.explain action
+
+The runner reads the head, lists the pull request's checks with the person's `gh`, and fetches the failed-step log
+of each failed GitHub Actions run of the same repository. It fetches at most 5 runs, each once. Each log is at most
+`FETCHED_LOG_MAX_BYTES`, cut at a line boundary and marked truncated. Other failed checks are named by their link
+only. The runner reads the head again. A moved head or a closed pull request is refused.
+
+The runner writes `ci/checks.json` and `ci/run-<id>.log`, each labelled untrusted. The checks file is an array with
+fields `name`, `workflow`, `state`, `bucket` (each at most 256 bytes), `link` or null, `actions_run` or null, and
+`log` (the relative path of the fetched log) or null. Failed checks come first. Past `FETCHED_CHECKS_MAX_BYTES`,
+entries without a log are dropped from the end and the item is marked truncated. A log that cannot be fetched
+leaves `log` null. The action writes nothing to GitHub. The room reply is the explanation.
 
 ## The flight config
 

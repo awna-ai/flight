@@ -63,19 +63,14 @@ fn head(value: &serde_json::Value) -> Result<(String, String), ActionError> {
 pub(crate) fn read_head(gh: &Gh, repo: &str, pr: u64) -> Result<(String, String), ActionError> {
     head(&view(gh, repo, pr, "headRefOid,state")?)
 }
-fn cut(text: &str, max: usize) -> (&str, bool) {
+pub(crate) fn cut(text: &str, max: usize) -> (&str, bool) {
     let mut n = text.len().min(max);
     while !text.is_char_boundary(n) {
         n -= 1;
     }
     (&text[..n], text.len() > max)
 }
-pub fn fetch(
-    gh: &Gh,
-    flight: &FlightConfig,
-    params: &Params,
-    workdir: &Workdir,
-) -> Result<Fetched, ActionError> {
+pub(crate) fn check_repo(flight: &FlightConfig, params: &Params) -> Result<(), ActionError> {
     if params.validate().is_err()
         || !flight
             .repos
@@ -84,6 +79,29 @@ pub fn fetch(
     {
         return Err(ActionError("the repository is not in the flight"));
     }
+    Ok(())
+}
+pub(crate) fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?
+        .write_all(bytes)
+}
+pub(crate) fn cut_at_line(bytes: &[u8], max: usize) -> Vec<u8> {
+    let bytes = &bytes[..bytes.len().min(max)];
+    let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
+    bytes[..end].to_vec()
+}
+pub fn fetch(
+    gh: &Gh,
+    flight: &FlightConfig,
+    params: &Params,
+    workdir: &Workdir,
+) -> Result<Fetched, ActionError> {
+    check_repo(flight, params)?;
     let value = view(
         gh,
         &params.repo,
@@ -119,11 +137,7 @@ pub fn fetch(
         FETCHED_DIFF_MAX_BYTES,
     )?;
     let (diff, truncated) = match output.stop {
-        Some(Stop::TooMuchOutput) => {
-            let bytes = &output.output[..output.output.len().min(FETCHED_DIFF_MAX_BYTES)];
-            let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
-            (bytes[..end].to_vec(), true)
-        }
+        Some(Stop::TooMuchOutput) => (cut_at_line(&output.output, FETCHED_DIFF_MAX_BYTES), true),
         None if output.exit_code == Some(0) => (output.output, false),
         _ => return Err(ActionError("gh could not read the diff")),
     };
@@ -148,13 +162,7 @@ pub fn fetch(
             (FetchedKind::PrBody, BODY_FILE, body.as_bytes(), body_cut),
             (FetchedKind::PrDiff, DIFF_FILE, diff.as_slice(), truncated),
         ] {
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(workdir.path().join(path))?
-                .write_all(bytes)?;
+            write_new(&workdir.path().join(path), bytes)?;
             items.push(FetchedItem {
                 what,
                 path: path.into(),

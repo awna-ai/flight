@@ -481,3 +481,21 @@ fn expire_continues_after_removal_failure() {
     assert!(queue.get(&key).unwrap().is_none());
     assert!(!work.path().exists());
 }
+
+#[test]
+fn reply_items_require_head_and_no_review() {
+    for action in [Action::PrSummarize, Action::CiExplain] {
+        let (_folder, _state, queue, _key, mut item) = setup();
+        item.action = action;
+        assert_eq!(
+            queue.hold(&item).unwrap_err().phrase(),
+            "a held result is damaged"
+        );
+        item.review = None;
+        item.head_commit = None;
+        assert_eq!(
+            queue.hold(&item).unwrap_err().phrase(),
+            "a held result is damaged"
+        );
+    }
+}
