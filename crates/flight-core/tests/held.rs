@@ -150,7 +150,8 @@ fn damaged_files_are_refused_and_strays_skipped() {
         }
         fs::remove_file(&path).unwrap();
     }
-    fs::write(folder.0.join("target"), b"{}").unwrap();
+    fs::write(folder.0.join("target"), serde_json::to_vec(&item).unwrap()).unwrap();
+    fs::set_permissions(folder.0.join("target"), fs::Permissions::from_mode(0o600)).unwrap();
     symlink(folder.0.join("target"), &path).unwrap();
     assert_eq!(
         queue.get(&key).unwrap_err().phrase(),
@@ -242,24 +243,33 @@ fn failed_post_keeps_item() {
 }
 #[test]
 fn expire_is_sorted_and_preserves_fresh_items() {
-    let (_folder, _state, queue, _key, item) = setup();
+    let (_folder, state, queue, _key, item) = setup();
     for (room, seq, time) in [("team-room", 3, 100), ("desk", 9, 100), ("desk", 2, 101)] {
         let mut next = item.clone();
         next.room = room.into();
         next.seq = seq;
         next.held_at = time;
         queue.hold(&next).unwrap();
+        Workdir::create(&state, &RunKey::new(room, seq).unwrap()).unwrap();
     }
     let replies = expire(&queue, 100 + HELD_MAX_SECS).unwrap();
     assert_eq!(
-        replies.iter().map(|p| p.request).collect::<Vec<_>>(),
+        replies.iter().map(|(_, p)| p.request).collect::<Vec<_>>(),
         [9, 3]
     );
-    for post in replies {
+    for (key, post) in replies {
+        assert!(!state.path().join("work").join(key.file_stem()).exists());
         assert_eq!(post.reason, Some(Reason::Expired));
         reply(post)
     }
     assert_eq!(queue.list().unwrap()[0].seq, 2);
+    assert!(
+        state
+            .path()
+            .join("work")
+            .join(RunKey::new("desk", 2).unwrap().file_stem())
+            .exists()
+    );
 }
 #[test]
 fn held_folder_symlink_and_item_name_mismatch_are_refused() {
@@ -351,10 +361,110 @@ fn invalid_items_cannot_be_held_or_read() {
     }
 }
 #[test]
-fn a_future_hold_does_not_expire_when_timestamp_addition_overflows() {
-    let (_folder, _state, queue, key, mut item) = setup();
-    item.held_at = u64::MAX - 1;
+fn maximum_held_at_is_refused_by_hold_and_get() {
+    let (_folder, state, queue, key, mut item) = setup();
+    item.held_at = u64::MAX;
+    assert!(queue.hold(&item).is_err(), "accepted maximum held_at");
+    let path = state
+        .path()
+        .join("held")
+        .join(format!("{}.json", key.file_stem()));
+    fs::write(&path, serde_json::to_vec(&item).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(queue.get(&key).is_err());
+}
+
+#[test]
+fn list_skips_damaged_items() {
+    let (_folder, state, queue, key, item) = setup();
     queue.hold(&item).unwrap();
-    assert!(expire(&queue, u64::MAX).unwrap().is_empty());
+    let damaged = RunKey::new("desk", 8).unwrap();
+    fs::write(
+        state
+            .path()
+            .join("held")
+            .join(format!("{}.json", damaged.file_stem())),
+        b"bad",
+    )
+    .unwrap();
+    assert_eq!(queue.list().unwrap(), vec![item]);
+    assert!(queue.get(&key).unwrap().is_some());
+}
+
+#[test]
+fn hold_removes_stale_temporary_file_and_cleans_failed_rename() {
+    let (_folder, state, queue, key, item) = setup();
+    let temporary = state
+        .path()
+        .join("held")
+        .join(format!(".{}.tmp", key.file_stem()));
+    fs::write(&temporary, b"stale").unwrap();
+    queue.hold(&item).unwrap();
+    assert!(!temporary.exists(), "stale temporary survived hold");
+    fs::write(&temporary, b"stale").unwrap();
+    assert_eq!(
+        queue.hold(&item).unwrap_err().phrase(),
+        "the result is already held"
+    );
+    assert!(!temporary.exists(), "failed hold left temporary");
     assert_eq!(queue.get(&key).unwrap(), Some(item));
+}
+
+#[test]
+fn every_call_checks_replaced_held_folder() {
+    let (folder, state, queue, key, item) = setup();
+    queue.hold(&item).unwrap();
+    fs::rename(state.path().join("held"), folder.0.join("other")).unwrap();
+    symlink(folder.0.join("other"), state.path().join("held")).unwrap();
+    let mut next = item.clone();
+    next.seq = 8;
+    assert!(queue.hold(&next).is_err());
+    assert!(queue.get(&key).is_err());
+    assert!(queue.list().is_err());
+    assert!(decline(&queue, &key).is_err());
+}
+#[test]
+fn successful_approve_ignores_work_removal_failure() {
+    let (folder, state, queue, key, item) = setup();
+    let work = Workdir::create(&state, &key).unwrap();
+    let locked = work.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("keep"), b"keep").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    queue.hold(&item).unwrap();
+    let env = fake(&folder, &"a".repeat(40), "OPEN", 0);
+    let source = |name: &str| env.get(name).cloned();
+    let outcome = approve(&Gh::new(&source, Duration::from_secs(2)), &queue, &key, 101);
+    if locked.exists() {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert!(
+        matches!(outcome, Ok(Approval::Posted(_))),
+        "successful post failed cleanup"
+    );
+    assert!(queue.get(&key).unwrap().is_none());
+}
+
+#[test]
+fn expire_continues_after_removal_failure() {
+    let (_folder, state, queue, key, item) = setup();
+    queue.hold(&item).unwrap();
+    let work = Workdir::create(&state, &key).unwrap();
+    let locked = work.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("keep"), b"keep").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    let mut next = item.clone();
+    next.seq = 8;
+    queue.hold(&next).unwrap();
+    let outcome = expire(&queue, item.held_at + HELD_MAX_SECS);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(outcome.is_ok(), "one failed removal stopped expiry");
+    assert_eq!(outcome.unwrap().len(), 1);
+    assert!(
+        queue
+            .get(&RunKey::new("desk", 8).unwrap())
+            .unwrap()
+            .is_none()
+    );
 }

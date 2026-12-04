@@ -175,9 +175,10 @@ exactly `LEFT` or `RIGHT`, and `body` is plain text of 1 to 8192 bytes.
 ## The pr.review action
 
 Before the command runs, the runner fetches the pull request with the person's `gh`, using its own stored sign-in,
-a cleared environment, prompts off and no pager. It writes `pr/title.txt`, `pr/body.md` and `pr/diff.patch` in the
+a cleared environment, prompts off and no pager. Each call has its own 120-second limit outside the run's time limit. It writes `pr/title.txt`, `pr/body.md` and `pr/diff.patch` in the
 working folder, each labelled untrusted. The pull request must be open. The head commit is read before and after the
-diff and must not change. It becomes `head_commit`. A diff past its cap is cut at a line boundary and marked truncated.
+diff and must not change. The diff is fetched for the pinned base and head commits with a three-dot compare,
+so it belongs to the pinned head. The head becomes `head_commit`. A diff past its cap is cut at a line boundary and marked truncated.
 
 After the run, each line comment must sit on a line of the fetched diff: a context or added line on the right, or a
 context or deleted line on the left. Other comments move into the body under `Comments on lines outside the diff:`.

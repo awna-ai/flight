@@ -8,7 +8,8 @@ each one leads to.
 `gh` runs as the command does: its own process group, bounded output and a time limit. Its environment is the fixed
 base plus its config folder names, with prompts, pager, colour and update notices off. No token variable is passed,
 so `gh` uses its stored sign-in. The repository is passed as one `--repo=` argument. The head is read before and after
-the diff; a closed pull request is refused. Line comments are checked against the fetched, possibly cut, diff.
+the diff; a closed pull request is refused. The diff is fetched for the pinned base and head commits with a
+three-dot compare, so it belongs to the pinned head. Line comments are checked against the fetched, possibly cut, diff.
 The review goes on standard input with event `COMMENT` and the pinned commit. Held results live on disk for 7 days;
 approve re-reads the state and head.
 

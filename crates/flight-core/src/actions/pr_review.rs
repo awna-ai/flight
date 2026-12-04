@@ -18,6 +18,8 @@ pub const DIFF_FILE: &str = "pr/diff.patch";
 pub const MOVED_HEADING: &str = "Comments on lines outside the diff:";
 pub const REVIEW_CUT_MARK: &str = "\n[cut to fit the review]";
 pub struct Fetched {
+    pub repo: String,
+    pub pr: u64,
     pub head_commit: String,
     pub items: Vec<FetchedItem>,
     pub diff: DiffLines,
@@ -82,7 +84,12 @@ pub fn fetch(
     {
         return Err(ActionError("the repository is not in the flight"));
     }
-    let value = view(gh, &params.repo, params.pr, "body,headRefOid,state,title")?;
+    let value = view(
+        gh,
+        &params.repo,
+        params.pr,
+        "baseRefOid,body,headRefOid,state,title",
+    )?;
     let title = value
         .get("title")
         .and_then(|v| v.as_str())
@@ -95,10 +102,19 @@ pub fn fetch(
     if state != "OPEN" {
         return Err(ActionError("the pull request is not open"));
     }
-    let number = params.pr.to_string();
-    let repo = format!("--repo={}", params.repo);
+    let base = value
+        .get("baseRefOid")
+        .and_then(|v| v.as_str())
+        .filter(|v| is_commit_id(v))
+        .ok_or(ActionError("gh printed something unexpected"))?;
+    let endpoint = format!("repos/{}/compare/{base}...{head_commit}", params.repo);
     let output = gh.call(
-        &["pr", "diff", &number, &repo, "--color=never"],
+        &[
+            "api",
+            "-H",
+            "Accept: application/vnd.github.diff",
+            &endpoint,
+        ],
         Vec::new(),
         FETCHED_DIFF_MAX_BYTES,
     )?;
@@ -152,6 +168,8 @@ pub fn fetch(
     };
     let items = store().map_err(|_| ActionError("the fetch could not be stored"))?;
     Ok(Fetched {
+        repo: params.repo.clone(),
+        pr: params.pr,
         head_commit,
         items,
         diff: DiffLines::parse(&diff),
@@ -204,9 +222,15 @@ pub fn post_review(
     review: &Review,
 ) -> Result<Option<String>, ActionError> {
     if !is_repository(repo) || !is_json_integer(pr) || !is_commit_id(head_commit) {
-        return Err(ActionError("not a review"));
+        return Err(ActionError("the review was not posted"));
     }
-    let input=serde_json::to_vec(&serde_json::json!({"commit_id":head_commit,"body":review.body,"event":"COMMENT","comments":review.comments})).map_err(|_|ActionError("the review was not posted"))?;
+    let input = serde_json::to_vec(&serde_json::json!({
+        "commit_id": head_commit,
+        "body": review.body,
+        "event": "COMMENT",
+        "comments": review.comments
+    }))
+    .map_err(|_| ActionError("the review was not posted"))?;
     let endpoint = format!("repos/{repo}/pulls/{pr}/reviews");
     let out = gh.call(
         &[
@@ -238,7 +262,6 @@ pub fn finish(
     gh: &Gh,
     flight: &FlightConfig,
     key: &RunKey,
-    params: &Params,
     fetched: &Fetched,
     result: &CommandResult,
     workdir: Workdir,
@@ -246,27 +269,37 @@ pub fn finish(
     now: u64,
 ) -> Result<ResultPost, ActionError> {
     let Some(review) = result.review.as_ref().filter(|_| {
-        result.status == CommandOutcome::Done && flight.matches.action == Action::PrReview
+        workdir.key() == key
+            && flight
+                .repos
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&fetched.repo))
+            && flight.matches.action == Action::PrReview
+            && result.validate(Action::PrReview).is_ok()
+            && result.status == CommandOutcome::Done
     }) else {
         let _ = workdir.remove();
         return Err(ActionError("not a review"));
     };
     let checked = check_review(review, &fetched.diff, &result.summary);
     if flight.post == PostMode::Held {
-        held.hold(&HeldItem {
+        if let Err(error) = held.hold(&HeldItem {
             version: 1,
             room: key.room().into(),
             seq: key.seq(),
             flight: flight.name.clone(),
             action: Action::PrReview,
-            repo: params.repo.clone(),
-            pr: params.pr,
+            repo: fetched.repo.clone(),
+            pr: fetched.pr,
             head_commit: Some(fetched.head_commit.clone()),
             held_at: now,
             summary: result.summary.clone(),
             review: Some(checked),
             head_moved: false,
-        })?;
+        }) {
+            let _ = workdir.remove();
+            return Err(error);
+        }
         return Ok(ResultPost {
             request: key.seq(),
             status: Status::Held,
@@ -276,15 +309,18 @@ pub fn finish(
         });
     }
     let posted = if flight.post == PostMode::Direct {
-        post_review(gh, &params.repo, params.pr, &fetched.head_commit, &checked)
+        post_review(
+            gh,
+            &fetched.repo,
+            fetched.pr,
+            &fetched.head_commit,
+            &checked,
+        )
     } else {
         Ok(None)
     };
-    let removed = workdir
-        .remove()
-        .map_err(|_| ActionError("the working folder could not be removed"));
+    let _ = workdir.remove();
     let link = posted?;
-    removed?;
     fit_summary(key.seq(), &result.summary, link.as_deref())
         .map_err(|_| ActionError("not a review"))
 }

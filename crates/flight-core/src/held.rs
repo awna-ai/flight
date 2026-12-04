@@ -68,24 +68,9 @@ impl HeldQueue {
             return Err(stored());
         }
         self.check_folder()?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(self.path(&key))
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    ActionError("the result is already held")
-                } else {
-                    stored()
-                }
-            })?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|_| stored())?;
-        self.sync()
+        self.write_item(&key, &bytes, false)
     }
+
     pub fn get(&self, key: &RunKey) -> Result<Option<HeldItem>, ActionError> {
         self.check_folder()?;
         let file = match OpenOptions::new()
@@ -131,7 +116,7 @@ impl HeldQueue {
             else {
                 continue;
             };
-            if let Some(item) = self.get(&key)? {
+            if let Ok(Some(item)) = self.get(&key) {
                 items.push(item);
             }
         }
@@ -140,32 +125,56 @@ impl HeldQueue {
     }
     fn rewrite(&self, key: &RunKey, item: &HeldItem) -> Result<(), ActionError> {
         self.check_folder()?;
+        let bytes = serde_json::to_vec(item).map_err(|_| stored())?;
+        self.write_item(key, &bytes, true)
+    }
+    fn write_item(&self, key: &RunKey, bytes: &[u8], replace: bool) -> Result<(), ActionError> {
         let temporary = self
             .state
             .join("held")
             .join(format!(".{}.tmp", key.file_stem()));
-        match fs::remove_file(&temporary) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(_) => return Err(stored()),
+        let write = || -> Result<(), ActionError> {
+            match fs::remove_file(&temporary) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return Err(stored()),
+            }
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&temporary)
+                .map_err(|_| stored())?;
+            file.write_all(bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|_| stored())?;
+            if !replace {
+                match fs::symlink_metadata(self.path(key)) {
+                    Ok(_) => return Err(ActionError("the result is already held")),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(_) => return Err(stored()),
+                }
+            }
+            fs::rename(&temporary, self.path(key)).map_err(|_| stored())?;
+            Ok(())
+        };
+        if let Err(error) = write() {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
         }
-        let bytes = serde_json::to_vec(item).map_err(|_| stored())?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)
-            .map_err(|_| stored())?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|_| stored())?;
-        fs::rename(&temporary, self.path(key)).map_err(|_| stored())?;
-        self.sync()
+        let _ = self.sync();
+        Ok(())
     }
-    fn remove(&self, key: &RunKey) -> Result<(), ActionError> {
-        self.check_folder()?;
-        fs::remove_file(self.path(key)).map_err(|_| stored())?;
+    fn remove_best_effort(&self, key: &RunKey) {
+        if self.check_folder().is_err() {
+            return;
+        }
+        let _ = fs::remove_file(self.path(key));
+        let _ = self.remove_work(key);
+        let _ = self.sync();
+    }
+    fn remove_work(&self, key: &RunKey) -> Result<(), ActionError> {
         let work = self.state.join("work").join(key.file_stem());
         match fs::symlink_metadata(&work) {
             Ok(meta) => {
@@ -179,6 +188,12 @@ impl HeldQueue {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(_) => return Err(stored()),
         }
+        Ok(())
+    }
+    fn remove(&self, key: &RunKey) -> Result<(), ActionError> {
+        self.check_folder()?;
+        fs::remove_file(self.path(key)).map_err(|_| stored())?;
+        self.remove_work(key)?;
         self.sync()
     }
 }
@@ -188,6 +203,7 @@ fn validate(item: &HeldItem) -> Option<RunKey> {
         || !contract::is_name(&item.flight)
         || !contract::is_repository(&item.repo)
         || !contract::is_json_integer(item.pr)
+        || !contract::is_json_integer(item.held_at)
         || item
             .head_commit
             .as_ref()
@@ -255,7 +271,7 @@ pub fn approve(
     };
     let post =
         contract::fit_summary(item.seq, &item.summary, link.as_deref()).map_err(|_| damaged())?;
-    queue.remove(key)?;
+    queue.remove_best_effort(key);
     Ok(Approval::Posted(post))
 }
 pub fn decline(queue: &HeldQueue, key: &RunKey) -> Result<ResultPost, ActionError> {
@@ -266,13 +282,14 @@ pub fn decline(queue: &HeldQueue, key: &RunKey) -> Result<ResultPost, ActionErro
         item.head_moved.then_some(Reason::HeadMoved),
     ))
 }
-pub fn expire(queue: &HeldQueue, now: u64) -> Result<Vec<ResultPost>, ActionError> {
+pub fn expire(queue: &HeldQueue, now: u64) -> Result<Vec<(RunKey, ResultPost)>, ActionError> {
     let mut posts = Vec::new();
     for item in queue.list()? {
         if expired(&item, now) {
             let key = RunKey::new(&item.room, item.seq).map_err(|_| damaged())?;
-            queue.remove(&key)?;
-            posts.push(declined(item.seq, Some(Reason::Expired)));
+            if queue.remove(&key).is_ok() {
+                posts.push((key, declined(item.seq, Some(Reason::Expired))));
+            }
         }
     }
     Ok(posts)

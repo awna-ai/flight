@@ -60,3 +60,20 @@ fn hunk_closing_delimiter_accepts_immediate_suffix() {
     let d = DiffLines::parse(b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@suffix\n x\n");
     assert!(d.contains("x", Side::Right, 1));
 }
+#[test]
+fn spaced_path_drops_one_git_trailing_tab() {
+    let d = DiffLines::parse(b"diff --git a/my file.txt b/my file.txt\n--- a/my file.txt\t\n+++ b/my file.txt\t\n@@ -0,0 +1,1 @@\n+added\n");
+    assert!(d.contains("my file.txt", Side::Right, 1));
+    assert!(!d.contains("my file.txt", Side::Left, 1));
+    let doubled =
+        DiffLines::parse(b"diff --git a/x b/x\n--- a/x\t\t\n+++ b/x\t\t\n@@ -0,0 +1 @@\n+added\n");
+    assert!(!doubled.contains("x", Side::Right, 1));
+}
+#[test]
+fn extra_deleted_line_ends_hunk_without_underflow() {
+    let d =
+        DiffLines::parse(b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +1,1 @@\n-a\n-b\n+c\n");
+    assert!(d.contains("x", Side::Left, 1));
+    assert!(!d.contains("x", Side::Left, 2));
+    assert!(!d.contains("x", Side::Right, 1));
+}

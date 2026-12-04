@@ -5,6 +5,7 @@ pub struct DiffLines {
     lines: HashMap<String, (HashSet<u64>, HashSet<u64>)>,
 }
 fn path(bytes: &[u8]) -> Option<String> {
+    let bytes = bytes.strip_suffix(b"\t").unwrap_or(bytes);
     let s = std::str::from_utf8(bytes).ok()?;
     if s == "/dev/null" {
         return None;

@@ -56,7 +56,7 @@ printf '\n' >> "$base/calls"
 /usr/bin/env > "$base/env-$n"
 case "$1" in
 view) case "$*" in *body,headRefOid,state,title*) file=view;; *) file=head;; esac;;
-diff) file=diff;;
+-H) file=diff;;
 *) file=api; cat > "$base/stdin-$n";;
 esac
 [ ! -f "$base/sleep-$file" ] || sleep 2
@@ -69,13 +69,13 @@ case "$file" in diff) cat "$base/diff.patch";; *) cat "$base/$file.json";; esac
     fs::set_permissions(f.0.join("bin/gh"), fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(
         f.0.join("view.json"),
-        serde_json::json!({"headRefOid":HEAD,"state":"OPEN","title":"Title","body":"Body"})
+        serde_json::json!({"baseRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","headRefOid":HEAD,"state":"OPEN","title":"Title","body":"Body"})
             .to_string(),
     )
     .unwrap();
     fs::write(
         f.0.join("head.json"),
-        serde_json::json!({"headRefOid":HEAD,"state":"OPEN"}).to_string(),
+        serde_json::json!({"baseRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","headRefOid":HEAD,"state":"OPEN"}).to_string(),
     )
     .unwrap();
     fs::write(
@@ -128,11 +128,13 @@ fn fetch_files_argv_environment_and_apply() {
     let (flight, mut task, work, _) = objects(&f);
     let got = fetch(&gh, &flight, &task.params, &work).unwrap();
     assert_eq!(got.head_commit, HEAD);
+    assert_eq!(got.repo, "example/widgets");
+    assert_eq!(got.pr, 42);
     got.apply(&mut task);
     encode_task(&task).unwrap();
     assert_eq!(
         fs::read_to_string(f.0.join("calls")).unwrap(),
-        "pr\tview\t42\t--repo=example/widgets\t--json\tbody,headRefOid,state,title\npr\tdiff\t42\t--repo=example/widgets\t--color=never\npr\tview\t42\t--repo=example/widgets\t--json\theadRefOid,state\n"
+        "pr\tview\t42\t--repo=example/widgets\t--json\tbaseRefOid,body,headRefOid,state,title\napi\t-H\tAccept: application/vnd.github.diff\trepos/example/widgets/compare/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb...aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\npr\tview\t42\t--repo=example/widgets\t--json\theadRefOid,state\n"
     );
     assert_eq!(
         fs::metadata(work.path().join("pr")).unwrap().mode() & 0o777,
@@ -328,28 +330,19 @@ fn post_modes_clean_or_hold_work() {
         let env = setup(&f);
         let source = |n: &str| env.get(n).cloned();
         let gh = Gh::new(&source, Duration::from_secs(20));
-        let (mut flight, task, work, held) = objects(&f);
+        let (mut flight, _task, work, held) = objects(&f);
         flight.post = mode;
         let path = work.path().to_owned();
         let fetched = Fetched {
+            repo: "example/widgets".into(),
+            pr: 42,
             head_commit: HEAD.into(),
             items: vec![],
             diff: DiffLines::parse(DIFF.as_bytes()),
         };
         let result: CommandResult = fixture("16-review-result.json");
         let key = RunKey::new("desk", 7).unwrap();
-        let reply = finish(
-            &gh,
-            &flight,
-            &key,
-            &task.params,
-            &fetched,
-            &result,
-            work,
-            &held,
-            10,
-        )
-        .unwrap();
+        let reply = finish(&gh, &flight, &key, &fetched, &result, work, &held, 10).unwrap();
         encode_post(&Post::Result(reply.clone())).unwrap();
         assert_eq!(path.exists(), mode == PostMode::Held);
         assert_eq!(held.get(&key).unwrap().is_some(), mode == PostMode::Held);
@@ -378,13 +371,18 @@ fn fetch_failures_and_time_limit() {
         ),
         (
             "view.json",
-            r#"{"title":"x","body":"","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"CLOSED"}"#,
+            r#"{"baseRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","title":"x","body":"","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"CLOSED"}"#,
             "the pull request is not open",
         ),
         (
             "head.json",
-            r#"{"headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"CLOSED"}"#,
+            r#"{"headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"MERGED"}"#,
             "the head moved during the fetch",
+        ),
+        (
+            "view.json",
+            r#"{"baseRefOid":"short","title":"x","body":"","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"OPEN"}"#,
+            "gh printed something unexpected",
         ),
         ("sleep-view", "", "gh could not read the pull request"),
     ] {
@@ -422,7 +420,7 @@ fn fetched_bounds_cut_utf8_and_diff_lines() {
     let body = format!("{}é", "x".repeat(FETCHED_BODY_MAX_BYTES - 1));
     fs::write(
         f.0.join("view.json"),
-        serde_json::json!({"title":title,"body":body,"headRefOid":HEAD,"state":"OPEN"}).to_string(),
+        serde_json::json!({"title":title,"body":body,"baseRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","headRefOid":HEAD,"state":"OPEN"}).to_string(),
     )
     .unwrap();
     fs::write(
@@ -495,9 +493,11 @@ fn not_a_review_removes_work_and_default_mode_is_held() {
     let env = setup(&f);
     let source = |n: &str| env.get(n).cloned();
     let gh = Gh::new(&source, Duration::from_secs(20));
-    let (flight, task, work, held) = objects(&f);
+    let (flight, _task, work, held) = objects(&f);
     let path = work.path().to_owned();
     let fetched = Fetched {
+        repo: "example/widgets".into(),
+        pr: 42,
         head_commit: HEAD.into(),
         items: vec![],
         diff: DiffLines::parse(b""),
@@ -513,7 +513,6 @@ fn not_a_review_removes_work_and_default_mode_is_held() {
             &gh,
             &flight,
             &RunKey::new("desk", 7).unwrap(),
-            &task.params,
             &fetched,
             &result,
             work,
@@ -564,7 +563,7 @@ fn default_decoded_config_holds_and_direct_failure_cleans_work() {
         let env = setup(&f);
         let source = |n: &str| env.get(n).cloned();
         let gh = Gh::new(&source, Duration::from_secs(20));
-        let (_, task, work, held) = objects(&f);
+        let (_, _task, work, held) = objects(&f);
         let path = work.path().to_owned();
         let config=flight_core::config::parse_config(b"member = 'alex'\n[[room]]\nid = 'desk'\n[[flight]]\nname = 'review'\ncommand = ['/bin/true']\nrepos = ['example/widgets']\n[flight.match]\naction = 'pr.review'\nroom = 'desk'\nfrom = [{host = 'desk', name = 'sam'}]\n").unwrap();
         let mut flight = config.flight[0].clone();
@@ -573,23 +572,15 @@ fn default_decoded_config_holds_and_direct_failure_cleans_work() {
             fs::write(f.0.join("exit-api"), "1").unwrap();
         }
         let fetched = Fetched {
+            repo: "example/widgets".into(),
+            pr: 42,
             head_commit: HEAD.into(),
             items: vec![],
             diff: DiffLines::parse(DIFF.as_bytes()),
         };
         let result: CommandResult = fixture("16-review-result.json");
         let key = RunKey::new("desk", 7).unwrap();
-        let reply = finish(
-            &gh,
-            &flight,
-            &key,
-            &task.params,
-            &fetched,
-            &result,
-            work,
-            &held,
-            0,
-        );
+        let reply = finish(&gh, &flight, &key, &fetched, &result, work, &held, 100);
         if direct {
             assert_eq!(reply.unwrap_err().phrase(), "the review was not posted");
             assert!(!path.exists());
@@ -619,6 +610,128 @@ fn oversized_post_response_is_a_failed_post() {
         post_review(
             &gh,
             "example/widgets",
+            42,
+            HEAD,
+            &Review {
+                body: "review".into(),
+                comments: vec![]
+            }
+        )
+        .unwrap_err()
+        .phrase(),
+        "the review was not posted"
+    );
+}
+
+#[test]
+fn finish_rejects_mismatched_key_repo_and_invalid_result() {
+    for case in ["key", "repo", "result"] {
+        let f = Folder::new();
+        let env = setup(&f);
+        let source = |n: &str| env.get(n).cloned();
+        let gh = Gh::new(&source, Duration::from_secs(2));
+        let (mut flight, _task, work, held) = objects(&f);
+        flight.post = PostMode::Direct;
+        let path = work.path().to_owned();
+        let fetched = Fetched {
+            repo: "example/widgets".into(),
+            pr: 42,
+            head_commit: HEAD.into(),
+            items: vec![],
+            diff: DiffLines::parse(DIFF.as_bytes()),
+        };
+        let mut result: CommandResult = fixture("16-review-result.json");
+        let key = RunKey::new("desk", if case == "key" { 8 } else { 7 }).unwrap();
+        if case == "repo" {
+            flight.repos.clear();
+        }
+        if case == "result" {
+            result.summary.clear();
+        }
+        let reply = finish(&gh, &flight, &key, &fetched, &result, work, &held, 100);
+        assert_eq!(reply.unwrap_err().phrase(), "not a review", "{case}");
+        assert!(!path.exists());
+        assert!(!f.0.join("calls").exists());
+    }
+}
+
+#[test]
+fn successful_direct_post_ignores_missing_work() {
+    let f = Folder::new();
+    let env = setup(&f);
+    let source = |n: &str| env.get(n).cloned();
+    let gh = Gh::new(&source, Duration::from_secs(2));
+    let (mut flight, _task, work, held) = objects(&f);
+    flight.post = PostMode::Direct;
+    let script_path = f.0.join("bin/gh");
+    let script = fs::read_to_string(&script_path).unwrap().replace(
+        "*) file=api; cat",
+        &format!("*) rm -rf '{}'; file=api; cat", work.path().display()),
+    );
+    fs::write(script_path, script).unwrap();
+    let fetched = Fetched {
+        repo: "example/widgets".into(),
+        pr: 42,
+        head_commit: HEAD.into(),
+        items: vec![],
+        diff: DiffLines::parse(DIFF.as_bytes()),
+    };
+    let result = fixture("16-review-result.json");
+    let post = finish(
+        &gh,
+        &flight,
+        &RunKey::new("desk", 7).unwrap(),
+        &fetched,
+        &result,
+        work,
+        &held,
+        100,
+    )
+    .unwrap();
+    assert_eq!(post.status, Status::Done);
+    assert!(post.link.is_some());
+}
+
+#[test]
+fn failed_hold_removes_work() {
+    let f = Folder::new();
+    let env = setup(&f);
+    let source = |n: &str| env.get(n).cloned();
+    let gh = Gh::new(&source, Duration::from_secs(2));
+    let (mut flight, _task, work, held) = objects(&f);
+    flight.post = PostMode::Held;
+    let path = work.path().to_owned();
+    let key = RunKey::new("desk", 7).unwrap();
+    fs::write(
+        f.0.join("state/held")
+            .join(format!("{}.json", key.file_stem())),
+        b"occupied",
+    )
+    .unwrap();
+    let fetched = Fetched {
+        repo: "example/widgets".into(),
+        pr: 42,
+        head_commit: HEAD.into(),
+        items: vec![],
+        diff: DiffLines::parse(DIFF.as_bytes()),
+    };
+    let result = fixture("16-review-result.json");
+    assert_eq!(
+        finish(&gh, &flight, &key, &fetched, &result, work, &held, 100)
+            .unwrap_err()
+            .phrase(),
+        "the result is already held"
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn invalid_post_arguments_have_post_error() {
+    let gh = Gh::new(&|_| None, Duration::ZERO);
+    assert_eq!(
+        post_review(
+            &gh,
+            "bad",
             42,
             HEAD,
             &Review {
