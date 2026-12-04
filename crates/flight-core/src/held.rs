@@ -192,8 +192,8 @@ impl HeldQueue {
     }
     fn remove(&self, key: &RunKey) -> Result<(), ActionError> {
         self.check_folder()?;
-        fs::remove_file(self.path(key)).map_err(|_| stored())?;
         self.remove_work(key)?;
+        fs::remove_file(self.path(key)).map_err(|_| stored())?;
         self.sync()
     }
 }

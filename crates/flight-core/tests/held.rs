@@ -460,11 +460,24 @@ fn expire_continues_after_removal_failure() {
     let outcome = expire(&queue, item.held_at + HELD_MAX_SECS);
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(outcome.is_ok(), "one failed removal stopped expiry");
-    assert_eq!(outcome.unwrap().len(), 1);
+    let posts = outcome.unwrap();
+    assert_eq!(posts.len(), 1);
+    assert!(posts.iter().all(|(removed, _)| removed != &key));
+    assert_eq!(queue.get(&key).unwrap(), Some(item.clone()));
     assert!(
         queue
             .get(&RunKey::new("desk", 8).unwrap())
             .unwrap()
             .is_none()
     );
+    let posts = expire(&queue, item.held_at + HELD_MAX_SECS).unwrap();
+    assert_eq!(posts.len(), 1);
+    let (removed, post) = posts.into_iter().next().unwrap();
+    assert_eq!(removed, key);
+    assert_eq!(post.request, 7);
+    assert_eq!(post.status, Status::Declined);
+    assert_eq!(post.reason, Some(Reason::Expired));
+    reply(post);
+    assert!(queue.get(&key).unwrap().is_none());
+    assert!(!work.path().exists());
 }
