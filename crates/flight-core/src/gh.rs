@@ -3,6 +3,7 @@ use std::{
     ffi::OsString,
     path::Path,
     process::Command,
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 pub const GH_TIME_LIMIT: Duration = Duration::from_secs(120);
@@ -10,6 +11,7 @@ pub const GH_JSON_MAX_BYTES: usize = 2_097_152;
 pub struct Gh<'a> {
     env: &'a dyn Fn(&str) -> Option<OsString>,
     limit: Duration,
+    cancel: Option<&'a AtomicBool>,
 }
 pub(crate) struct GhOutput {
     pub(crate) output: Vec<u8>,
@@ -18,7 +20,22 @@ pub(crate) struct GhOutput {
 }
 impl<'a> Gh<'a> {
     pub fn new(env: &'a dyn Fn(&str) -> Option<OsString>, limit: Duration) -> Self {
-        Self { env, limit }
+        Self {
+            env,
+            limit,
+            cancel: None,
+        }
+    }
+    pub fn with_cancel(
+        env: &'a dyn Fn(&str) -> Option<OsString>,
+        limit: Duration,
+        cancel: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            env,
+            limit,
+            cancel: Some(cancel),
+        }
     }
     pub(crate) fn call_with_cache(
         &self,
@@ -77,8 +94,16 @@ impl<'a> Gh<'a> {
         ] {
             command.env(name, value);
         }
-        let finished = process::run_bounded(command, input, max_output, self.limit, Instant::now())
-            .map_err(|()| ActionError("gh could not be started"))?;
+        let never_cancelled = AtomicBool::new(false);
+        let finished = process::run_bounded(
+            command,
+            input,
+            max_output,
+            self.limit,
+            Instant::now(),
+            self.cancel.unwrap_or(&never_cancelled),
+        )
+        .map_err(|()| ActionError("gh could not be started"))?;
         Ok(GhOutput {
             output: finished.output,
             exit_code: finished.status.and_then(|status| status.code()),
@@ -204,6 +229,29 @@ mod tests {
         let output = gh.call(&[], Vec::new(), 8192).unwrap();
         let text = String::from_utf8(output.output).unwrap();
         assert!(!text.lines().any(|line| line.starts_with("XDG_CACHE_HOME=")));
+        fs::remove_dir_all(folder).unwrap();
+    }
+    #[test]
+    fn shared_cancel_stops_gh_before_its_limit() {
+        let folder = std::env::temp_dir().join(format!("flight-gh-cancel-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let script = folder.join("gh");
+        fs::write(&script, "#!/bin/sh\n/bin/sleep 60\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let env = |name: &str| (name == "PATH").then(|| folder.as_os_str().to_owned());
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let output = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            Gh::with_cancel(&env, Duration::from_secs(1), &cancel)
+                .call(&[], Vec::new(), 8192)
+                .unwrap()
+        });
+        assert_eq!(output.stop, Some(process::Stop::Stopped));
+        assert!(started.elapsed() < Duration::from_millis(800));
         fs::remove_dir_all(folder).unwrap();
     }
     #[test]

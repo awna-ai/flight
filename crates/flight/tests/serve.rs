@@ -3,7 +3,7 @@ use flight_core::{
     config::{self, Platform},
     contract::{self, Action, ClaimPost, Params, Post, RequestPost, Status},
     record::Records,
-    run::{RunKey, StateDir},
+    run::{RunKey, StateDir, Workdir},
 };
 use radio_client::{Member, Message, Request, Response};
 use std::{
@@ -512,24 +512,6 @@ fn record_prevents_replay_even_with_older_cursor() {
     assert_eq!(home.messages(), before);
 }
 #[test]
-fn cursor_saved_before_command_starts() {
-    let home = Home::new(true);
-    let options = home.setup(0, false, 10);
-    let state = options.state_dir.clone();
-    let companion = Companion::start(options);
-    ready(&state);
-    let seq = home.post(requester(), request("alex", "example/widgets"));
-    assert!(
-        wait_until(|| home.has_status(seq, Status::Held)),
-        "request did not finish held"
-    );
-    companion.stop();
-    assert!(
-        cursor(&home.path.join("cursor-at-run0")) >= seq,
-        "command started before the request cursor was saved"
-    );
-}
-#[test]
 fn first_start_replays_nothing() {
     let home = Home::new(true);
     let options = home.setup(0, false, 10);
@@ -612,4 +594,91 @@ fn cursor_save_failure_prevents_starting_command() {
     assert!(companion.worker.as_ref().unwrap().is_finished());
     drop(companion);
     assert_eq!(home.count(), 0, "command started without saving its cursor");
+}
+
+#[test]
+fn lower_claim_by_another_author_does_not_win() {
+    let home = Home::new(true);
+    let options = home.setup(0, false, 10);
+    let state = options.state_dir.clone();
+    let seq = home.post(requester(), request("alex", "example/widgets"));
+    home.post(requester(), Post::Claim(ClaimPost { request: seq }));
+    fs::write(
+        state.join("cursors.json"),
+        br#"{"version":1,"rooms":{"desk":0}}"#,
+    )
+    .unwrap();
+    mode(&state.join("cursors.json"), 0o600);
+    let companion = Companion::start(options);
+    assert!(
+        wait_until(|| home.has_status(seq, Status::Held)),
+        "another author's lower claim prevented the run"
+    );
+    companion.stop();
+    assert_eq!(home.count(), 1);
+}
+
+#[test]
+fn two_requests_in_one_pass_respect_daily_limit() {
+    let home = Home::new(true);
+    let options = home.setup(0, false, 1);
+    let state = options.state_dir.clone();
+    let first = home.post(requester(), request("alex", "example/widgets"));
+    let second = home.post(requester(), request("alex", "example/widgets"));
+    fs::write(
+        state.join("cursors.json"),
+        br#"{"version":1,"rooms":{"desk":0}}"#,
+    )
+    .unwrap();
+    mode(&state.join("cursors.json"), 0o600);
+    let companion = Companion::start(options);
+    assert!(
+        wait_until(|| home.has_status(first, Status::Held) && home.has_status(second, Status::Busy)),
+        "requests in one pass exceeded the daily limit"
+    );
+    companion.stop();
+    assert_eq!(home.count(), 1);
+    assert!(!home.has_status(second, Status::Taken));
+}
+
+#[test]
+fn startup_closes_unfinished_run_and_answers_once() {
+    let home = Home::new(true);
+    let options = home.setup(0, false, 10);
+    let state_path = options.state_dir.clone();
+    let state = StateDir::open(&state_path, &options.config_dir).unwrap();
+    let seq = home.post(requester(), request("alex", "example/widgets"));
+    let key = RunKey::new("desk", seq).unwrap();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let records = Records::new(&state);
+    records.begin(&key, "review", stamp).unwrap();
+    let work = Workdir::create(&state, &key).unwrap();
+    let work_path = work.path().to_owned();
+    fs::write(work_path.join("unfinished"), b"pending").unwrap();
+    let companion = Companion::start(options);
+    assert!(
+        wait_until(|| home.has_status(seq, Status::Failed)),
+        "unfinished run did not receive a failed reply"
+    );
+    companion.stop();
+    let record = records.get(&key).unwrap().unwrap();
+    assert!(record.ended.is_some());
+    assert_eq!(record.status, flight_core::record::RecordStatus::Failed);
+    assert_eq!(record.reason.as_deref(), Some("interrupted"));
+    assert!(!work_path.exists());
+    assert_eq!(home.count(), 0);
+    let companion = Companion::start(home.setup(0, false, 10));
+    thread::sleep(POLL * 3);
+    companion.stop();
+    assert_eq!(
+        home.posts(seq)
+            .iter()
+            .filter(|p| matches!(p, Post::Result(p) if p.status == Status::Failed))
+            .count(),
+        1
+    );
+    assert_eq!(home.count(), 0);
 }

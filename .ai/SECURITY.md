@@ -130,6 +130,7 @@ Flight holds no secret. The table names what it touches.
 - `Cargo.lock` is committed and every build uses `--locked`. Git dependencies are pinned to a commit.
 - `radio-client` is a git dependency pinned to commit `09f499a6519ea4c0e92340d861a7ad294849c689`. The gate builds
   the test-only Radio daemon from the same commit into `target/test-radio`, never into the host's install folders.
+  `radio-client` pins `serde_json` exactly to `=1.0.151`, so the workspace uses that version until the pin moves.
 - Every package is `publish = false`.
 
 ## Known gaps and accepted risks
@@ -154,6 +155,7 @@ Flight holds no secret. The table names what it touches.
 | X16 | **Each `gh` call has its own 120-second limit outside the run's time limit.** A `pr.review` or `pr.summarize` fetch makes up to three calls (six minutes) and a `ci.explain` fetch up to thirteen (twenty-six minutes). | A slow GitHub is not the command's time. | The companion step, which may cap the whole fetch. |
 | X17 | **A CI log can hold what a workflow printed, a secret GitHub didn't mask included.** It reaches the person's command, and through the model maybe the summary. | Flight can't tell a secret in a log from other text, and the log is what the action explains; held by default (F9) puts the person between the summary and the room. | never |
 | X18 | **Claims depend on one room home ordering the posts.** Two companions of one person reading rooms not homed together cannot agree on a claim order. | Network rooms are not taken yet. | Requester keys exist and network-room admission is designed. |
+| X19 | **Local room authors are self-declared.** Any process that can reach Radio's socket runs as the person and may post under any name. The `from` match is a same-user control, not an identity check. | Local processes already share the person's authority. | Requester keys exist. |
 
 ## Who to tell
 
@@ -162,6 +164,9 @@ details, and the owners will reply with one.
 
 ## Change log
 
+- 2026-12-03: the serve fix-up bounds scans and stop, keeps accepted claims until decided, closes crashed runs,
+  and limits reply retries. Gap X19 names self-declared local authors, and the supply-chain notes record the
+  client's exact `serde_json` pin.
 - 2026-12-03: the serve step adds local-room polling, first-start cursors, claim ordering, one app registration,
   and a pinned Radio client and test daemon. Gap X18 names the limit for rooms not homed together.
 - 2026-12-03: the summary and explanation step adds reply-only actions, bounded checks and failed-step logs, and

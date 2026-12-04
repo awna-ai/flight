@@ -270,3 +270,35 @@ fn refused_log_preserves_started_record() {
     fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
     r.finish(&started, &ran(RunStatus::Refused), 102).unwrap();
 }
+
+#[test]
+fn unfinished_only_lists_records_without_an_end() {
+    let t = Temp::new();
+    let s = t.state();
+    let records = Records::new(&s);
+    let first = RunKey::new("desk", 1).unwrap();
+    let second = RunKey::new("desk", 2).unwrap();
+    let ended = records.begin(&first, "alex", 100).unwrap();
+    records.finish(&ended, &ran(RunStatus::Done), 101).unwrap();
+    records.begin(&second, "sam", 100).unwrap();
+    fs::write(s.path().join("runs/unrelated.json"), "bad").unwrap();
+    assert_eq!(records.unfinished().unwrap(), vec![(second, "sam".into())]);
+}
+
+#[test]
+fn interrupted_record_is_failed_and_cannot_be_finished_twice() {
+    let t = Temp::new();
+    let state = t.state();
+    let records = Records::new(&state);
+    let key = RunKey::new("desk", 1).unwrap();
+    let begun = records.begin(&key, "review", 100).unwrap();
+    let ended = records.interrupt(&begun, 200).unwrap();
+    assert_eq!(ended.status, RecordStatus::Failed);
+    assert_eq!(ended.reason.as_deref(), Some("interrupted"));
+    assert_eq!(ended.ended, Some(200));
+    assert_eq!(ended.version, 1);
+    assert_eq!(ended.exit_code, None);
+    assert_eq!(ended.signal, None);
+    assert!(records.unfinished().unwrap().is_empty());
+    assert!(records.interrupt(&begun, 201).is_err());
+}

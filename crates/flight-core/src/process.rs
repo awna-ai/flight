@@ -14,6 +14,7 @@ use std::{
 };
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stop {
+    Stopped,
     TimedOut,
     TooMuchOutput,
     OutputLeftOpen,
@@ -31,6 +32,7 @@ pub(crate) fn run_bounded(
     max_output: usize,
     deadline: Duration,
     start: Instant,
+    stop: &AtomicBool,
 ) -> Result<Finished, ()> {
     command
         .stdin(Stdio::piped())
@@ -83,6 +85,9 @@ pub(crate) fn run_bounded(
     let mut status = None;
     let mut reaped_at = None;
     let failure = loop {
+        if stop.load(Ordering::Relaxed) {
+            break Some(Stop::Stopped);
+        }
         if start.elapsed() >= deadline {
             break Some(Stop::TimedOut);
         }

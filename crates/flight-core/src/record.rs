@@ -39,6 +39,25 @@ impl Records {
             state: state.path().to_owned(),
         }
     }
+    pub fn unfinished(&self) -> Result<Vec<(RunKey, String)>, RunError> {
+        let mut unfinished = Vec::new();
+        for entry in fs::read_dir(self.state.join("runs"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(key) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                .and_then(RunKey::from_file_stem)
+            else {
+                continue;
+            };
+            let record = self.get(&key)?.ok_or(RunError("a run record is damaged"))?;
+            if record.ended.is_none() {
+                unfinished.push((key, record.flight));
+            }
+        }
+        Ok(unfinished)
+    }
     fn path(&self, key: &RunKey) -> PathBuf {
         self.state
             .join("runs")
@@ -81,17 +100,6 @@ impl Records {
         Ok(record)
     }
     pub fn finish(&self, record: &RunRecord, ran: &Ran, now: u64) -> Result<RunRecord, RunError> {
-        if record.status != RecordStatus::Started {
-            return Err(RunError("the run is already finished"));
-        }
-        let key = RunKey::new(&record.room, record.seq)?;
-        let current = self.get(&key)?.ok_or(RunError("a run record is damaged"))?;
-        if current.status != RecordStatus::Started {
-            return Err(RunError("the run is already finished"));
-        }
-        if current != *record {
-            return Err(RunError("a run record is damaged"));
-        }
         let mut final_record = record.clone();
         final_record.ended = Some(now);
         final_record.exit_code = ran.exit_code;
@@ -104,6 +112,33 @@ impl Records {
                 RecordStatus::Failed
             }
         };
+        self.store_finished(record, final_record)
+    }
+    pub fn interrupt(&self, record: &RunRecord, now: u64) -> Result<RunRecord, RunError> {
+        let mut final_record = record.clone();
+        final_record.ended = Some(now);
+        final_record.status = RecordStatus::Failed;
+        final_record.reason = Some("interrupted".into());
+        final_record.exit_code = None;
+        final_record.signal = None;
+        self.store_finished(record, final_record)
+    }
+    fn store_finished(
+        &self,
+        record: &RunRecord,
+        final_record: RunRecord,
+    ) -> Result<RunRecord, RunError> {
+        if record.status != RecordStatus::Started {
+            return Err(RunError("the run is already finished"));
+        }
+        let key = RunKey::new(&record.room, record.seq)?;
+        let current = self.get(&key)?.ok_or(RunError("a run record is damaged"))?;
+        if current.status != RecordStatus::Started {
+            return Err(RunError("the run is already finished"));
+        }
+        if current != *record {
+            return Err(RunError("a run record is damaged"));
+        }
         let bytes = serde_json::to_vec(&final_record)
             .map_err(|_| RunError("the run could not be stored"))?;
         let mut log = OpenOptions::new()

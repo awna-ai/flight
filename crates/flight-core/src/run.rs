@@ -160,6 +160,7 @@ impl Workdir {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailReason {
     Setup,
+    Stopped,
     Spawn,
     Exit,
     Signal,
@@ -173,6 +174,7 @@ impl FailReason {
     pub fn word(self) -> &'static str {
         match self {
             Self::Setup => "setup",
+            Self::Stopped => "stopped",
             Self::Spawn => "spawn",
             Self::Exit => "exit",
             Self::Signal => "signal",
@@ -218,6 +220,25 @@ pub fn run_with(
     env: &dyn Fn(&str) -> Option<OsString>,
     time_limit: Duration,
 ) -> Ran {
+    run_with_cancel(
+        flight,
+        task,
+        workdir,
+        env,
+        time_limit,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+/// The caller must not reap this run's children: do not ignore SIGCHLD or install
+/// a handler that calls waitpid(-1).
+pub fn run_with_cancel(
+    flight: &FlightConfig,
+    task: &Task,
+    workdir: Workdir,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    time_limit: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Ran {
     let start = Instant::now();
     let mut ran = Ran {
         status: RunStatus::Failed(FailReason::Setup),
@@ -240,7 +261,7 @@ pub fn run_with(
     };
     if let Some(body) = setup() {
         execute(
-            flight, task, &workdir, env, time_limit, start, body, &mut ran,
+            flight, task, &workdir, env, time_limit, start, body, &mut ran, cancel,
         );
     }
     if ran.status == RunStatus::Done {
@@ -261,6 +282,7 @@ fn execute(
     start: Instant,
     body: Vec<u8>,
     ran: &mut Ran,
+    cancel: &std::sync::atomic::AtomicBool,
 ) {
     let mut command = Command::new(&flight.command[0]);
     command
@@ -286,6 +308,7 @@ fn execute(
         task.limits.result_max_bytes,
         deadline,
         start,
+        cancel,
     ) {
         Ok(finished) => finished,
         Err(()) => {
@@ -296,6 +319,7 @@ fn execute(
     let status = finished.status;
     let bytes = finished.output;
     let failure = finished.stop.map(|stop| match stop {
+        crate::process::Stop::Stopped => FailReason::Stopped,
         crate::process::Stop::TimedOut => FailReason::TimedOut,
         crate::process::Stop::TooMuchOutput => FailReason::TooMuchOutput,
         crate::process::Stop::OutputLeftOpen => FailReason::OutputLeftOpen,

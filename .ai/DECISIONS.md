@@ -10,18 +10,30 @@ folder is refused. A room without a saved cursor starts at its last sequence num
 history. Every room's cursor is saved before a run starts and after a read pass advances it. A run record is checked
 before claiming, so a restart does not run a recorded request again.
 
-A companion sends each claim directly once, without a history check or retry, and takes its sequence number only
-from an accepted answer. Any other outcome is remembered as lost: the claim may still have applied, so the
-companion posts no reply and runs nothing. It runs only when its claim has the lowest sequence number for that
-request. The room's home supplies the ordering. A companion restarted after claiming but before its run record
-begins re-claims, loses to its own earlier claim, and stays silent; this accepted edge can leave a request unanswered.
+A companion posts a claim without a history check and takes its sequence number only from an accepted answer.
+If Radio definitely refuses the claim with `not a member`, the companion registers once and sends it once more.
+Any other refusal or uncertain outcome is remembered as lost, so the companion posts no reply and runs nothing.
+An accepted claim is kept until decided: a failed read-back retries the same claim sequence, never another claim.
+Only claims by this companion's own member (`flight` and the request's `to`) count, and the lowest sequence wins.
+The room's home supplies the ordering. A companion restarted after claiming but before its run record begins
+re-claims, loses to its own earlier claim, and stays silent; this accepted edge can leave a request unanswered.
+
+Every history scan processes pages of at most 500 posts and stops after 10 pages, checking stop between pages.
+A claim whose span cannot be covered within that bound is lost silently. Replies check for their exact body by
+the companion's member before posting, and check again after an uncertain answer before one retry. The scan bound
+can permit a rare duplicate reply. Each queued reply gets at most five attempts, and a failed reply never blocks
+polling other rooms. Saved cursors prune decided claim state. Requests already past their flight's `wait_minutes`
+get `busy` on admission, and queued requests keep the request's original timestamp.
 
 One worker runs at a time while polling continues, so admission can answer busy or queue work without starting
-another command. Replies check for their exact body by the companion's member before posting, and check again
-after an uncertain answer before one retry. This rules out duplicate replies from retries, history replay on first
-start, and parallel runs within one companion; network rooms remain refused until requester keys exist. On stop,
-the active run finishes, then pending replies get at most 30 seconds in total. Undelivered replies are lost, while
-run records remain to prevent a restart from running the request again.
+another command. Its record begins on the polling thread before spawning, so the next admission sees the run in
+the daily count. On stop, unstarted ready and waiting work gets `busy`; the active run has 30 seconds to finish
+before its process group is cancelled. A second stop signal cancels it at once. Pending replies then get at most
+30 seconds in total. Undelivered replies are lost, while run records remain to prevent a restart from running the
+request again. At the next start, a crashed run with no end time is closed as failed with reason `interrupted`,
+its working folder is removed unless a held result needs it, and a `failed` reply is queued through the same
+idempotent post. These rules prevent history replay on first start and parallel runs within one companion;
+network rooms remain refused until requester keys exist.
 
 ## 2026-12-03: D14. A summary and a CI explanation write only the room reply, and pin the head
 

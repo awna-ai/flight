@@ -518,3 +518,50 @@ fn escaped_group_holding_stdout_fails_after_grace() {
     assert!(!path.exists());
     drop(cleanup);
 }
+
+#[test]
+fn cancelled_run_kills_process_group_and_removes_work() {
+    let root = Folder::new();
+    let pid_file = root.0.join("child");
+    let leader_file = root.0.join("leader");
+    let (flight, task, work) = setup(
+        &root,
+        "echo $$ > \"$2\"; sleep 60 & echo $! > \"$1\"; sleep 60",
+        &[pid_file.to_str().unwrap(), leader_file.to_str().unwrap()],
+    );
+    let path = work.path().to_owned();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let started = Instant::now();
+    let ran = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        flight_core::run::run_with_cancel(
+            &flight,
+            &task,
+            work,
+            &|_| None,
+            Duration::from_secs(3),
+            &cancel,
+        )
+    });
+    assert_eq!(ran.status, RunStatus::Failed(FailReason::Stopped));
+    assert_eq!(FailReason::Stopped.word(), "stopped");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!path.exists());
+    for file in [pid_file, leader_file] {
+        let pid = fs::read_to_string(file).unwrap().trim().parse().unwrap();
+        let start = Instant::now();
+        while !gone(pid) && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let remains = !gone(pid);
+        if remains {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+        }
+        assert!(!remains, "cancelled process survived");
+    }
+}

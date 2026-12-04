@@ -6,7 +6,7 @@ use flight_core::{
     held::{self, HeldQueue},
     matching::{self, Decision, Incoming, NotTakenLimiter},
     queue::{Admit, WaitQueue},
-    record::Records,
+    record::{Records, RunRecord},
     run::{self, RunKey, RunStatus, StateDir, Workdir},
 };
 use radio_client::{Member, Message, Request, Response};
@@ -38,33 +38,39 @@ pub struct Options {
     pub env: Environment,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ServeError(&'static str);
+pub enum ServeError {
+    Fixed(&'static str),
+    Radio,
+}
 impl ServeError {
     pub fn phrase(&self) -> &'static str {
-        self.0
+        match self {
+            Self::Fixed(phrase) => phrase,
+            Self::Radio => "Radio did not answer",
+        }
     }
 }
 impl fmt::Display for ServeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.phrase())
     }
 }
 impl std::error::Error for ServeError {}
 impl From<run::RunError> for ServeError {
     fn from(e: run::RunError) -> Self {
-        Self(e.phrase())
+        Self::Fixed(e.phrase())
     }
 }
 impl From<config::ConfigError> for ServeError {
     fn from(e: config::ConfigError) -> Self {
-        Self(e.phrase())
+        Self::Fixed(e.phrase())
     }
 }
 fn io_error(_: std::io::Error) -> ServeError {
-    ServeError("the serve state could not be stored")
+    ServeError::Fixed("the serve state could not be stored")
 }
 fn radio_error() -> ServeError {
-    ServeError("Radio did not answer")
+    ServeError::Radio
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -85,13 +91,13 @@ fn lock(state: &Path) -> Result<File, ServeError> {
         .map_err(io_error)?;
     let meta = file.metadata().map_err(io_error)?;
     if !meta.is_file() || meta.uid() != config::effective_uid() || meta.mode() & 0o7077 != 0 {
-        return Err(ServeError("the serve lock is not private"));
+        return Err(ServeError::Fixed("the serve lock is not private"));
     }
     // SAFETY: the file owns a live descriptor for the lifetime of this call.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = std::io::Error::last_os_error();
         return Err(if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            ServeError("another serve is running")
+            ServeError::Fixed("another serve is running")
         } else {
             io_error(error)
         });
@@ -105,9 +111,9 @@ fn already_posted(messages: &[Message], me: &Member, body: &str) -> Option<u64> 
         .map(|m| m.seq)
         .min()
 }
-fn claim_wins(messages: &[Message], request: u64, ours: u64) -> bool {
+fn claim_wins(messages: &[Message], request: u64, ours: u64, me: &Member) -> bool {
     messages.iter().filter(|message| {
-        if message.kind != "post" || message.seq > ours {
+        if message.kind != "post" || message.seq > ours || message.author != *me {
             return false;
         }
         matches!(decode_post(&message.body), Ok(Some(Post::Claim(claim))) if claim.request == request)
@@ -115,7 +121,7 @@ fn claim_wins(messages: &[Message], request: u64, ours: u64) -> bool {
 }
 
 fn read_cursors(state: &Path, uid: u32) -> Result<BTreeMap<String, u64>, ServeError> {
-    let private = ServeError("the cursor file is not private");
+    let private = ServeError::Fixed("the cursor file is not private");
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -129,7 +135,7 @@ fn read_cursors(state: &Path, uid: u32) -> Result<BTreeMap<String, u64>, ServeEr
     if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o7077 != 0 {
         return Err(private);
     }
-    let damaged = ServeError("the cursor file is damaged");
+    let damaged = ServeError::Fixed("the cursor file is damaged");
     if meta.len() > 65536 {
         return Err(damaged);
     }
@@ -169,9 +175,9 @@ fn save_cursors(state: &Path, rooms: &BTreeMap<String, u64>) -> Result<(), Serve
         Err(e) => return Err(io_error(e)),
     }
     let bytes = serde_json::to_vec(&serde_json::json!({"version":1,"rooms":rooms}))
-        .map_err(|_| ServeError("the cursor file could not be stored"))?;
+        .map_err(|_| ServeError::Fixed("the cursor file could not be stored"))?;
     if bytes.len() > 65536 {
-        return Err(ServeError("the cursor file is too large"));
+        return Err(ServeError::Fixed("the cursor file is too large"));
     }
     let mut file = OpenOptions::new()
         .write(true)
@@ -188,13 +194,31 @@ fn save_cursors(state: &Path, rooms: &BTreeMap<String, u64>) -> Result<(), Serve
         .and_then(|f| f.sync_all())
         .map_err(io_error)
 }
-struct Radio {
+const SCAN_PAGES_MAX: usize = 10;
+static NEVER_STOP: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+type Script = Arc<std::sync::Mutex<VecDeque<Result<Response, String>>>>;
+struct Radio<'a> {
+    stop: &'a AtomicBool,
     socket: PathBuf,
     me: Member,
     deadline: Option<Instant>,
+    #[cfg(test)]
+    script: Option<Script>,
+    #[cfg(test)]
+    calls: Arc<std::sync::Mutex<Vec<Request>>>,
 }
-impl Radio {
+impl Radio<'_> {
     fn exchange(&self, req: &Request) -> Result<Response, String> {
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            self.calls.lock().unwrap().push(req.clone());
+            return script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted response");
+        }
         let Some(deadline) = self.deadline else {
             return radio_client::request(&self.socket, req);
         };
@@ -228,7 +252,7 @@ impl Radio {
             members: vec![self.me.clone()],
         })
         .map(|_| ())
-        .map_err(|_| ServeError("Radio refused the registration"))
+        .map_err(|_| ServeError::Fixed("Radio refused the registration"))
     }
     fn read(&self, room: &str, since: u64) -> Result<Vec<Message>, ServeError> {
         let mut messages = self
@@ -245,23 +269,46 @@ impl Radio {
         }
         Ok(messages)
     }
-    fn history(
-        &self,
-        room: &str,
-        mut since: u64,
-        through: Option<u64>,
-    ) -> Result<Vec<Message>, ServeError> {
-        let mut all = Vec::new();
-        loop {
-            let messages = self.read(room, since)?;
-            let full = messages.len() == 500;
-            let last = messages.last().map(|m| m.seq);
-            all.extend(messages);
-            if !full || through.is_some_and(|end| last.is_some_and(|last| last >= end)) {
-                return Ok(all);
+    fn find_post(&self, room: &str, mut since: u64, body: &str) -> Result<Option<u64>, ServeError> {
+        for _ in 0..SCAN_PAGES_MAX {
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(radio_error());
             }
-            since = last.ok_or_else(radio_error)?;
+            let messages = self.read(room, since)?;
+            if let Some(seq) = already_posted(&messages, &self.me, body) {
+                return Ok(Some(seq));
+            }
+            let full = messages.len() == 500;
+            since = messages.last().map_or(since, |m| m.seq);
+            if !full {
+                break;
+            }
         }
+        // A reply older than the bounded scan may be duplicated; keeping memory and work bounded wins.
+        Ok(None)
+    }
+    fn wins(&self, room: &str, request: u64, ours: u64) -> Result<bool, ServeError> {
+        let mut since = request;
+        let mut wins = false;
+        for _ in 0..SCAN_PAGES_MAX {
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(radio_error());
+            }
+            let messages = self.read(room, since)?;
+            if messages.iter().any(|m| m.seq < ours && m.author == self.me && m.kind == "post"
+                && matches!(decode_post(&m.body), Ok(Some(Post::Claim(c))) if c.request == request)) {
+                return Ok(false);
+            }
+            wins |= claim_wins(&messages, request, ours, &self.me);
+            if messages.last().is_some_and(|m| m.seq >= ours) {
+                return Ok(wins);
+            }
+            if messages.len() < 500 {
+                return Ok(false);
+            }
+            since = messages.last().expect("full page").seq;
+        }
+        Ok(false)
     }
     fn send(&self, room: &str, body: &str) -> Result<Response, String> {
         let req = Request::Post {
@@ -281,17 +328,15 @@ impl Radio {
         Ok(answer)
     }
     fn post_once(&self, room: &str, after: u64, post: &Post) -> Result<u64, ServeError> {
-        let body = encode_post(post).map_err(|e| ServeError(e.phrase()))?;
-        if let Some(seq) = already_posted(&self.history(room, after, None)?, &self.me, &body) {
+        let body = encode_post(post).map_err(|e| ServeError::Fixed(e.phrase()))?;
+        if let Some(seq) = self.find_post(room, after, &body)? {
             return Ok(seq);
         }
         for attempt in 0..2 {
             match self.send_reply(room, &body) {
                 Ok(answer) if answer.ok => return answer.seq.ok_or_else(radio_error),
                 Err(e) if e == radio_client::NO_ANSWER && attempt == 0 => {
-                    if let Some(seq) =
-                        already_posted(&self.history(room, after, None)?, &self.me, &body)
-                    {
+                    if let Some(seq) = self.find_post(room, after, &body)? {
                         return Ok(seq);
                     }
                 }
@@ -319,13 +364,45 @@ fn reply(request: u64, status: Status) -> ResultPost {
         link: None,
     }
 }
-fn work(state: &StateDir, loaded: &LoadedConfig, env: &Environment, job: &Job) -> ResultPost {
+fn work(
+    state: &StateDir,
+    loaded: &LoadedConfig,
+    env: &Environment,
+    job: &Job,
+    record: &RunRecord,
+    cancel: &AtomicBool,
+) -> ResultPost {
+    let result = work_inner(state, loaded, env, job, record, cancel);
+    let records = Records::new(state);
+    if records
+        .get(&job.key)
+        .is_ok_and(|r| r.is_some_and(|r| r.ended.is_none()))
+    {
+        let _ = records.finish(record, &setup_failure(), now());
+    }
+    result
+}
+fn setup_failure() -> run::Ran {
+    run::Ran {
+        status: RunStatus::Failed(run::FailReason::Setup),
+        result: None,
+        exit_code: None,
+        signal: None,
+        elapsed: Duration::ZERO,
+        workdir: None,
+    }
+}
+fn work_inner(
+    state: &StateDir,
+    loaded: &LoadedConfig,
+    env: &Environment,
+    job: &Job,
+    record: &RunRecord,
+    cancel: &AtomicBool,
+) -> ResultPost {
     let failed = reply(job.key.seq(), Status::Failed);
     let flight = &loaded.config.flight[job.index];
     let records = Records::new(state);
-    let Ok(record) = records.begin(&job.key, &flight.name, now()) else {
-        return failed;
-    };
     let Ok(workdir) = Workdir::create(state, &job.key) else {
         return failed;
     };
@@ -361,7 +438,7 @@ fn work(state: &StateDir, loaded: &LoadedConfig, env: &Environment, job: &Job) -
             result_max_bytes: RESULT_MAX_BYTES,
         },
     };
-    let gh = Gh::new(env.as_ref(), flight_core::gh::GH_TIME_LIMIT);
+    let gh = Gh::with_cancel(env.as_ref(), flight_core::gh::GH_TIME_LIMIT, cancel);
     match task.action {
         Action::PrReview => {
             let fetched = match pr_review::fetch(&gh, flight, &task.params, &workdir) {
@@ -372,14 +449,15 @@ fn work(state: &StateDir, loaded: &LoadedConfig, env: &Environment, job: &Job) -
                 }
             };
             fetched.apply(&mut task);
-            let mut ran = run::run_with(
+            let mut ran = run::run_with_cancel(
                 flight,
                 &task,
                 workdir,
                 env.as_ref(),
                 Duration::from_secs(u64::from(task.limits.minutes) * 60),
+                cancel,
             );
-            if records.finish(&record, &ran, now()).is_err() {
+            if records.finish(record, &ran, now()).is_err() {
                 if let Some(workdir) = ran.workdir.take() {
                     let _ = workdir.remove();
                 }
@@ -429,12 +507,19 @@ fn work(state: &StateDir, loaded: &LoadedConfig, env: &Environment, job: &Job) -
 }
 
 pub fn serve(options: &Options, stop: &AtomicBool) -> Result<(), ServeError> {
+    serve_with_cancel(options, stop, Arc::new(AtomicBool::new(false)))
+}
+pub fn serve_with_cancel(
+    options: &Options,
+    stop: &AtomicBool,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), ServeError> {
     let state = StateDir::open(&options.state_dir, &options.config_dir)?;
     let _lock = lock(state.path())?;
     let loaded = config::load_config(&options.config_dir)?;
     let hello = radio_client::request(&options.radio_socket, &Request::Hello {}).map_err(|e| {
         if e == radio_client::NOT_RUNNING {
-            ServeError("Radio is not running")
+            ServeError::Fixed("Radio is not running")
         } else {
             radio_error()
         }
@@ -449,51 +534,80 @@ pub fn serve(options: &Options, stop: &AtomicBool) -> Result<(), ServeError> {
                 .all(|op| ops.iter().any(|s| s == op))
         })
     {
-        return Err(ServeError("Radio is too old"));
+        return Err(ServeError::Fixed("Radio is too old"));
     }
     let radio = Radio {
+        stop,
         socket: options.radio_socket.clone(),
         deadline: None,
+        #[cfg(test)]
+        script: None,
+        #[cfg(test)]
+        calls: Arc::default(),
         me: Member {
             kind: "flight".into(),
             name: loaded.config.member.clone(),
         },
     };
     radio.register()?;
-    let mut cursors = read_cursors(state.path(), config::effective_uid())?;
-    let mut after = None;
-    let mut rooms = BTreeMap::new();
-    loop {
-        let page = radio
-            .request(&Request::ListRooms {
-                after: after.clone(),
-                limit: Some(500),
-            })?
-            .rooms
-            .ok_or_else(radio_error)?;
-        let full = page.len() == 500;
-        after = page.last().map(|room| room.id.clone());
-        for room in page {
-            rooms.insert(room.id, room.last_seq);
+    let mut service = Service::new(state, loaded, radio, BTreeMap::new(), options.env.clone())?;
+    service.cancel = cancel;
+    let initialized = (|| -> Result<(), ServeError> {
+        service.recover()?;
+        let mut cursors = read_cursors(service.state.path(), config::effective_uid())?;
+        let mut after = None;
+        let mut rooms = BTreeMap::new();
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let page = service
+                .radio
+                .request(&Request::ListRooms {
+                    after: after.clone(),
+                    limit: Some(500),
+                })?
+                .rooms
+                .ok_or_else(radio_error)?;
+            let full = page.len() == 500;
+            after = page.last().map(|room| room.id.clone());
+            for room in page {
+                if service
+                    .loaded
+                    .config
+                    .room
+                    .iter()
+                    .any(|configured| configured.id == room.id)
+                {
+                    rooms.insert(room.id, room.last_seq);
+                }
+            }
+            if !full {
+                break;
+            }
         }
-        if !full {
-            break;
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
         }
+        for room in &service.loaded.config.room {
+            let last = rooms.get(&room.id).ok_or(ServeError::Fixed(
+                "a configured room is not on this computer",
+            ))?;
+            cursors.entry(room.id.clone()).or_insert(*last);
+        }
+        service.cursors = cursors;
+        service.save()?;
+        Ok(())
+    })();
+    if let Err(error) = initialized {
+        let _ = service.shutdown(Duration::from_secs(30), options.poll);
+        return Err(error);
     }
-    for room in &loaded.config.room {
-        let last = rooms
-            .get(&room.id)
-            .ok_or(ServeError("a configured room is not on this computer"))?;
-        cursors.entry(room.id.clone()).or_insert(*last);
-    }
-    save_cursors(state.path(), &cursors)?;
-    let mut service = Service::new(state, loaded, radio, cursors, options.env.clone())?;
-    let mut last_warning = None;
     let mut failure = None;
     while !stop.load(Ordering::Relaxed) {
         if let Err(e) = service.tick(stop) {
-            if e.phrase() == "Radio did not answer" {
-                warn_radio(&mut last_warning);
+            if e == ServeError::Radio {
+                warn_radio(&mut service.warning);
             } else {
                 failure = Some(e);
                 break;
@@ -501,8 +615,8 @@ pub fn serve(options: &Options, stop: &AtomicBool) -> Result<(), ServeError> {
         }
         pause(options.poll, stop);
     }
-    service.shutdown(Duration::from_secs(30), options.poll)?;
-    failure.map_or(Ok(()), Err)
+    let shutdown = service.shutdown(Duration::from_secs(30), options.poll);
+    failure.map_or(shutdown, Err)
 }
 fn pause(poll: Duration, stop: &AtomicBool) {
     let start = Instant::now();
@@ -515,18 +629,19 @@ fn pause(poll: Duration, stop: &AtomicBool) {
 }
 fn warn_radio(last: &mut Option<Instant>) {
     if last.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) {
-        eprintln!("flight serve: Radio did not answer");
+        let _ = writeln!(std::io::stderr(), "flight serve: Radio did not answer");
         *last = Some(Instant::now());
     }
 }
 struct Worker {
     thread: thread::JoinHandle<()>,
     outcome: mpsc::Receiver<(RunKey, ResultPost)>,
+    key: RunKey,
 }
-struct Service {
+struct Service<'a> {
     state: Arc<StateDir>,
     loaded: Arc<LoadedConfig>,
-    radio: Radio,
+    radio: Radio<'a>,
     cursors: BTreeMap<String, u64>,
     env: Environment,
     records: Records,
@@ -534,22 +649,29 @@ struct Service {
     queue: WaitQueue,
     waiting: HashMap<String, Job>,
     seen: HashSet<String>,
+    pending: HashMap<String, u64>,
+    attempts: HashMap<String, u8>,
+    warning: Option<Instant>,
+    reply_warning: Option<Instant>,
+    cancel: Arc<AtomicBool>,
     limiter: NotTakenLimiter,
     worker: Option<Worker>,
     ready: Option<Job>,
+    #[cfg(test)]
+    worker_gate: Option<Arc<std::sync::Barrier>>,
     outbox: VecDeque<(RunKey, ResultPost)>,
     expiry: Instant,
 }
-impl Service {
+impl<'a> Service<'a> {
     fn new(
         state: StateDir,
         loaded: LoadedConfig,
-        radio: Radio,
+        radio: Radio<'a>,
         cursors: BTreeMap<String, u64>,
         env: Environment,
     ) -> Result<Self, ServeError> {
         let records = Records::new(&state);
-        let held = HeldQueue::open(&state).map_err(|e| ServeError(e.phrase()))?;
+        let held = HeldQueue::open(&state).map_err(|e| ServeError::Fixed(e.phrase()))?;
         Ok(Self {
             state: Arc::new(state),
             loaded: Arc::new(loaded),
@@ -561,23 +683,99 @@ impl Service {
             queue: WaitQueue::new(),
             waiting: HashMap::new(),
             seen: HashSet::new(),
+            pending: HashMap::new(),
+            attempts: HashMap::new(),
+            warning: None,
+            reply_warning: None,
+            cancel: Arc::new(AtomicBool::new(false)),
             limiter: NotTakenLimiter::new(),
             worker: None,
             ready: None,
+            #[cfg(test)]
+            worker_gate: None,
             outbox: VecDeque::new(),
             expiry: Instant::now(),
         })
     }
+    fn save(&mut self) -> Result<(), ServeError> {
+        save_cursors(self.state.path(), &self.cursors)?;
+        let cursors = &self.cursors;
+        let keep = |stem: &String| {
+            RunKey::from_file_stem(stem)
+                .is_none_or(|key| cursors.get(key.room()).is_none_or(|seq| key.seq() > *seq))
+        };
+        self.seen.retain(keep);
+        self.pending.retain(|key, _| keep(key));
+        Ok(())
+    }
+    fn recover(&mut self) -> Result<(), ServeError> {
+        for (key, _) in self.records.unfinished()? {
+            let record = self
+                .records
+                .get(&key)?
+                .ok_or(ServeError::Fixed("a run record is damaged"))?;
+            if self
+                .held
+                .get(&key)
+                .map_err(|e| ServeError::Fixed(e.phrase()))?
+                .is_none()
+            {
+                let path = self.state.path().join("work").join(key.file_stem());
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) => {
+                        if meta.is_dir() {
+                            fs::remove_dir_all(path)
+                        } else {
+                            fs::remove_file(path)
+                        }
+                        .map_err(io_error)?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(io_error(e)),
+                }
+            }
+            self.records.interrupt(&record, now())?;
+            self.outbox
+                .push_back((key.clone(), reply(key.seq(), Status::Failed)));
+        }
+        Ok(())
+    }
+    fn stop_unstarted(&mut self) {
+        if let Some(job) = self.ready.take() {
+            self.outbox
+                .push_back((job.key.clone(), reply(job.key.seq(), Status::Busy)));
+        }
+        for (_, job) in self.waiting.drain() {
+            self.outbox
+                .push_back((job.key.clone(), reply(job.key.seq(), Status::Busy)));
+        }
+    }
     fn shutdown(&mut self, budget: Duration, poll: Duration) -> Result<(), ServeError> {
-        // Finish the active run before starting the reply budget.
+        self.shutdown_with_grace(budget, poll, Duration::from_secs(30))
+    }
+    fn shutdown_with_grace(
+        &mut self,
+        budget: Duration,
+        poll: Duration,
+        grace: Duration,
+    ) -> Result<(), ServeError> {
+        self.stop_unstarted();
+        let worker_deadline = Instant::now() + grace;
+        let mut failure = None;
         while self.worker.is_some() {
-            self.collect()?;
+            if Instant::now() >= worker_deadline {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            if let Err(error) = self.collect() {
+                failure = Some(error);
+            }
             if self.worker.is_some() {
                 thread::sleep(Duration::from_millis(20));
             }
         }
         let deadline = Instant::now() + budget;
         self.radio.deadline = Some(deadline);
+        self.radio.stop = &NEVER_STOP;
         while !self.outbox.is_empty() && Instant::now() < deadline {
             if self.flush().is_err() {
                 thread::sleep(
@@ -588,27 +786,61 @@ impl Service {
         }
         // Undelivered replies are lost; the run records still prevent a rerun.
         self.outbox.clear();
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
     fn flush(&mut self) -> Result<(), ServeError> {
-        while let Some((key, post)) = self.outbox.front() {
-            self.radio
-                .post_once(key.room(), key.seq(), &Post::Result(post.clone()))?;
-            self.outbox.pop_front();
+        let mut failure = None;
+        for _ in 0..self.outbox.len() {
+            let (key, post) = self.outbox.pop_front().expect("queued reply");
+            let stem = key.file_stem();
+            match self
+                .radio
+                .post_once(key.room(), key.seq(), &Post::Result(post.clone()))
+            {
+                Ok(_) => {
+                    self.attempts.remove(&stem);
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    let attempts = self.attempts.entry(stem.clone()).or_default();
+                    *attempts += 1;
+                    if *attempts < 5 {
+                        self.outbox.push_back((key, post));
+                    } else {
+                        self.attempts.remove(&stem);
+                        if self
+                            .reply_warning
+                            .is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+                        {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "flight serve: a reply could not be posted"
+                            );
+                            self.reply_warning = Some(Instant::now());
+                        }
+                    }
+                }
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
+    }
+    fn flush_warn(&mut self) {
+        if self.flush().is_err() {
+            warn_radio(&mut self.warning);
+        }
     }
     fn collect(&mut self) -> Result<(), ServeError> {
         if self.worker.as_ref().is_some_and(|w| w.thread.is_finished()) {
             let worker = self.worker.take().expect("finished worker");
-            worker
-                .thread
-                .join()
-                .map_err(|_| ServeError("the run worker stopped"))?;
+            if worker.thread.join().is_err() {
+                self.outbox
+                    .push_back((worker.key.clone(), reply(worker.key.seq(), Status::Failed)));
+                return Err(ServeError::Fixed("the run worker stopped"));
+            }
             let result = worker
                 .outcome
                 .recv()
-                .map_err(|_| ServeError("the run worker stopped"))?;
+                .map_err(|_| ServeError::Fixed("the run worker stopped"))?;
             self.outbox.push_back(result);
         }
         Ok(())
@@ -626,34 +858,72 @@ impl Service {
         if let Some(next) = next {
             self.ready = self.waiting.remove(&next.key.file_stem());
             if self.ready.is_none() {
-                return Err(ServeError("a waiting request is missing"));
+                return Err(ServeError::Fixed("a waiting request is missing"));
             }
         }
         Ok(())
     }
     fn start(&mut self) -> Result<(), ServeError> {
-        let Some(job) = self.ready.as_ref() else {
+        if self.radio.stop.load(Ordering::Relaxed) {
             return Ok(());
-        };
+        }
+        if self.ready.is_none() {
+            return Ok(());
+        }
         // The cursor includes this request before either taken or the worker can start.
-        save_cursors(self.state.path(), &self.cursors)?;
+        self.save()?;
+        let job = self.ready.as_ref().expect("ready request");
         self.radio.post_once(
             job.key.room(),
             job.key.seq(),
             &Post::Result(reply(job.key.seq(), Status::Taken)),
         )?;
+        if self.radio.stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let job = self.ready.take().expect("ready request");
+        let record =
+            match self
+                .records
+                .begin(&job.key, &self.loaded.config.flight[job.index].name, now())
+            {
+                Ok(record) => record,
+                Err(_) => {
+                    self.outbox
+                        .push_back((job.key.clone(), reply(job.key.seq(), Status::Failed)));
+                    return Ok(());
+                }
+            };
+        let key = job.key.clone();
+        let cancel = self.cancel.clone();
         let state = self.state.clone();
         let loaded = self.loaded.clone();
         let env = self.env.clone();
         let (sender, outcome) = mpsc::channel();
+        #[cfg(test)]
+        let gate = self.worker_gate.clone();
         let thread = thread::Builder::new()
             .spawn(move || {
-                let result = work(&state, &loaded, &env, &job);
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    gate.wait();
+                }
+                let result = work(&state, &loaded, &env, &job, &record, &cancel);
                 let _ = sender.send((job.key, result));
             })
-            .map_err(|_| ServeError("the run worker could not start"))?;
-        self.worker = Some(Worker { thread, outcome });
+            .map_err(|_| {
+                if let Ok(Some(record)) = self.records.get(&key) {
+                    let _ = self.records.finish(&record, &setup_failure(), now());
+                }
+                self.outbox
+                    .push_back((key.clone(), reply(key.seq(), Status::Failed)));
+                ServeError::Fixed("the run worker could not start")
+            })?;
+        self.worker = Some(Worker {
+            thread,
+            outcome,
+            key,
+        });
         Ok(())
     }
     fn message(&mut self, room: &str, msg: &Message) -> Result<(), ServeError> {
@@ -679,7 +949,6 @@ impl Service {
         match matching::decide(&self.loaded.config, &incoming) {
             Decision::Ignore => (),
             Decision::NotTaken => {
-                self.seen.insert(stem);
                 if self
                     .limiter
                     .allow(&msg.author_host, &msg.author.name, Instant::now())
@@ -690,26 +959,43 @@ impl Service {
             }
             Decision::Run { index, .. } => {
                 let body = encode_post(&Post::Claim(ClaimPost { request: msg.seq }))
-                    .map_err(|e| ServeError(e.phrase()))?;
-                // A claim whose answer was lost may still have applied. Run nothing:
-                // at worst nobody answers, rather than risking two runs.
-                self.seen.insert(stem.clone());
-                let claim = match self.radio.send(room, &body) {
-                    Ok(answer) if answer.ok => match answer.seq {
-                        Some(seq) => seq,
-                        None => return Ok(()),
-                    },
-                    _ => return Ok(()),
+                    .map_err(|e| ServeError::Fixed(e.phrase()))?;
+                let claim = if let Some(claim) = self.pending.get(&stem) {
+                    *claim
+                } else {
+                    match self.radio.send_reply(room, &body) {
+                        Ok(answer) if answer.ok => match answer.seq {
+                            Some(seq) => {
+                                self.pending.insert(stem.clone(), seq);
+                                seq
+                            }
+                            None => {
+                                self.seen.insert(stem);
+                                return Ok(());
+                            }
+                        },
+                        _ => {
+                            self.seen.insert(stem);
+                            return Ok(());
+                        }
+                    }
                 };
-                let messages = self.radio.history(room, msg.seq, Some(claim))?;
-                if !claim_wins(&messages, msg.seq, claim) {
+                let wins = self.radio.wins(room, msg.seq, claim)?;
+                self.pending.remove(&stem);
+                self.seen.insert(stem.clone());
+                if !wins {
                     return Ok(());
                 }
                 let flight = &self.loaded.config.flight[index];
-                let stamp = now();
+                let current = now();
+                let stamp = (msg.sent_at.floor().max(0.0) as u64).min(current);
+                if current.saturating_sub(stamp) > u64::from(flight.limits.wait_minutes) * 60 {
+                    self.outbox.push_back((key, reply(msg.seq, Status::Busy)));
+                    return Ok(());
+                }
                 let started = self
                     .records
-                    .started_since(&flight.name, stamp - stamp % 86_400)?;
+                    .started_since(&flight.name, current - current % 86_400)?;
                 let job = Job {
                     key: key.clone(),
                     index,
@@ -739,17 +1025,19 @@ impl Service {
     }
     fn tick(&mut self, stop: &AtomicBool) -> Result<(), ServeError> {
         self.collect()?;
-        self.flush()?;
+        self.flush_warn();
         if stop.load(Ordering::Relaxed) {
+            self.stop_unstarted();
             return Ok(());
         }
         self.next()?;
         self.start()?;
         if self.expiry.elapsed() >= Duration::from_secs(60) {
-            self.outbox
-                .extend(held::expire(&self.held, now()).map_err(|e| ServeError(e.phrase()))?);
+            self.outbox.extend(
+                held::expire(&self.held, now()).map_err(|e| ServeError::Fixed(e.phrase()))?,
+            );
             self.expiry = Instant::now();
-            self.flush()?;
+            self.flush_warn();
         }
         let rooms: Vec<_> = self
             .loaded
@@ -763,7 +1051,7 @@ impl Service {
                 break;
             }
             let mut moved = false;
-            loop {
+            for _ in 0..SCAN_PAGES_MAX {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -780,7 +1068,7 @@ impl Service {
                     if let Err(error) = self.message(&room, &msg) {
                         self.cursors.insert(room.clone(), previous);
                         if moved {
-                            save_cursors(self.state.path(), &self.cursors)?;
+                            self.save()?;
                         }
                         return Err(error);
                     }
@@ -789,14 +1077,14 @@ impl Service {
                         break;
                     }
                     self.start()?;
-                    self.flush()?;
+                    self.flush_warn();
                 }
                 if !full {
                     break;
                 }
             }
             if moved {
-                save_cursors(self.state.path(), &self.cursors)?;
+                self.save()?;
             }
         }
         Ok(())
@@ -852,11 +1140,21 @@ mod tests {
             message(8, r#"{"kind":"flight/claim/1","request":4}"#),
             message(12, r#"{"kind":"flight/claim/1","request":4}"#),
         ];
-        assert!(!claim_wins(&messages, 4, 9));
-        assert!(claim_wins(&messages, 4, 8));
-        assert!(claim_wins(&messages, 3, 6));
-        assert!(!claim_wins(&messages, 5, 9));
-        assert!(!claim_wins(&messages, 4, 7));
+        assert!(!claim_wins(&messages, 4, 9, &message(1, "").author));
+        assert!(claim_wins(&messages, 4, 8, &message(1, "").author));
+        assert!(claim_wins(&messages, 3, 6, &message(1, "").author));
+        assert!(!claim_wins(&messages, 5, 9, &message(1, "").author));
+        assert!(!claim_wins(&messages, 4, 7, &message(1, "").author));
+    }
+    #[test]
+    fn other_authors_cannot_win_claim() {
+        let mut foreign = message(5, r#"{"kind":"flight/claim/1","request":4}"#);
+        foreign.author = Member {
+            kind: "helper".into(),
+            name: "sam".into(),
+        };
+        let ours = message(8, r#"{"kind":"flight/claim/1","request":4}"#);
+        assert!(claim_wins(&[foreign, ours], 4, 8, &message(1, "").author));
     }
     struct Folder(std::path::PathBuf);
     impl Folder {
@@ -926,7 +1224,7 @@ mod tests {
         std::os::unix::fs::symlink("missing", &path).unwrap();
         assert!(read_cursors(&dir.0, flight_core::config::effective_uid()).is_err());
     }
-    fn service_fixture() -> (Folder, Service) {
+    fn service_fixture() -> (Folder, Service<'static>) {
         let dir = Folder::new();
         let config_dir = dir.0.join("config");
         fs::create_dir(&config_dir).unwrap();
@@ -949,8 +1247,13 @@ match={action="pr.review",room="desk",from=[{host="desk",name="alex"},{host="des
             allow: vec![None],
         };
         let radio = Radio {
+            stop: &NEVER_STOP,
             socket: dir.0.join("missing.sock"),
             deadline: None,
+            #[cfg(test)]
+            script: None,
+            #[cfg(test)]
+            calls: Arc::default(),
             me: Member {
                 kind: "flight".into(),
                 name: "alex".into(),
@@ -980,6 +1283,297 @@ match={action="pr.review",room="desk",from=[{host="desk",name="alex"},{host="des
             }))
             .unwrap(),
         )
+    }
+    fn script(service: &mut Service, responses: Vec<Result<Response, String>>) {
+        service.radio.script = Some(Arc::new(std::sync::Mutex::new(responses.into())));
+    }
+    fn accepted(seq: u64) -> Result<Response, String> {
+        Ok(Response {
+            ok: true,
+            seq: Some(seq),
+            ..Response::default()
+        })
+    }
+    fn page(messages: Vec<Message>) -> Result<Response, String> {
+        Ok(Response {
+            ok: true,
+            messages: Some(messages),
+            ..Response::default()
+        })
+    }
+    fn incoming_request() -> Message {
+        let mut msg = request_message();
+        msg.author = Member {
+            kind: "helper".into(),
+            name: "sam".into(),
+        };
+        msg.sent_at = now() as f64;
+        msg
+    }
+    #[test]
+    fn accepted_claim_readback_retries_without_second_claim() {
+        let (_dir, mut service) = service_fixture();
+        let msg = incoming_request();
+        script(
+            &mut service,
+            vec![
+                accepted(8),
+                Err(radio_client::NO_ANSWER.into()),
+                page(vec![message(8, r#"{"kind":"flight/claim/1","request":4}"#)]),
+            ],
+        );
+        assert!(service.message("desk", &msg).is_err());
+        assert!(service.seen.is_empty());
+        assert!(service.message("desk", &msg).is_ok());
+        assert!(service.ready.is_some());
+        let calls = service.radio.calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|r| matches!(r, Request::Post { .. }))
+                .count(),
+            1
+        );
+    }
+    #[test]
+    fn refused_unregistered_claim_registers_and_retries_once() {
+        let (_dir, mut service) = service_fixture();
+        script(
+            &mut service,
+            vec![
+                Ok(Response {
+                    error: Some("not a member".into()),
+                    ..Response::default()
+                }),
+                accepted(0),
+                accepted(8),
+                page(vec![message(8, r#"{"kind":"flight/claim/1","request":4}"#)]),
+            ],
+        );
+        service.message("desk", &incoming_request()).unwrap();
+        assert!(service.ready.is_some());
+        assert_eq!(service.radio.calls.lock().unwrap().len(), 4);
+    }
+    #[test]
+    fn not_taken_does_not_remain_seen() {
+        let (_dir, mut service) = service_fixture();
+        let mut msg = incoming_request();
+        msg.body = msg.body.replace("example/widgets", "example/other");
+        service.message("desk", &msg).unwrap();
+        assert_eq!(service.outbox.len(), 1);
+        assert!(service.seen.is_empty());
+    }
+    #[test]
+    fn reply_failure_does_not_block_room_reading() {
+        let (_dir, mut service) = service_fixture();
+        service
+            .outbox
+            .push_back((RunKey::new("desk", 4).unwrap(), reply(4, Status::Busy)));
+        script(
+            &mut service,
+            vec![
+                Err(radio_client::NO_ANSWER.into()),
+                page(vec![message(9, "plain")]),
+                Err(radio_client::NO_ANSWER.into()),
+            ],
+        );
+        assert!(service.tick(&AtomicBool::new(false)).is_ok());
+        assert_eq!(service.cursors["desk"], 9);
+    }
+    #[test]
+    fn old_request_is_busy_at_admission() {
+        let (_dir, mut service) = service_fixture();
+        let mut msg = incoming_request();
+        msg.sent_at = 1.9;
+        script(
+            &mut service,
+            vec![
+                accepted(8),
+                page(vec![message(8, r#"{"kind":"flight/claim/1","request":4}"#)]),
+            ],
+        );
+        service.message("desk", &msg).unwrap();
+        assert!(service.ready.is_none());
+        assert_eq!(service.outbox.front().unwrap().1.status, Status::Busy);
+    }
+    fn ready_job(service: &Service<'_>) -> Job {
+        Job {
+            key: RunKey::new("desk", 4).unwrap(),
+            index: 0,
+            author: service.radio.me.clone(),
+            host: "desk".into(),
+            request: match decode_post(&request_message().body).unwrap().unwrap() {
+                Post::Request(r) => r,
+                _ => unreachable!(),
+            },
+        }
+    }
+    #[test]
+    fn record_exists_before_worker_enters() {
+        let (_dir, mut service) = service_fixture();
+        let job = ready_job(&service);
+        let key = job.key.clone();
+        service.ready = Some(job);
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        service.worker_gate = Some(gate.clone());
+        let mut responses = vec![page(vec![]), accepted(8)];
+        responses.extend(vec![Err(radio_client::NO_ANSWER.into()); 5]);
+        script(&mut service, responses);
+        service.start().unwrap();
+        let recorded = service.records.get(&key).unwrap().is_some();
+        gate.wait();
+        service
+            .shutdown(Duration::from_millis(1), Duration::from_millis(1))
+            .unwrap();
+        assert!(recorded, "record was not begun before spawning the worker");
+        assert!(service.records.get(&key).unwrap().unwrap().ended.is_some());
+    }
+    #[test]
+    fn startup_sweep_closes_record_cleans_work_and_queues_failed() {
+        let (_dir, mut service) = service_fixture();
+        let key = RunKey::new("desk", 4).unwrap();
+        service.records.begin(&key, "review", now()).unwrap();
+        let work = Workdir::create(&service.state, &key).unwrap();
+        let path = work.path().to_owned();
+        service.recover().unwrap();
+        let record = service.records.get(&key).unwrap().unwrap();
+        assert_eq!(record.status, flight_core::record::RecordStatus::Failed);
+        assert_eq!(record.reason.as_deref(), Some("interrupted"));
+        assert!(!path.exists());
+        assert_eq!(service.outbox.front().unwrap().1.status, Status::Failed);
+        service.recover().unwrap();
+        assert_eq!(service.outbox.len(), 1);
+    }
+    #[test]
+    fn saved_cursor_prunes_only_decided_prefix() {
+        let (_dir, mut service) = service_fixture();
+        for seq in [4, 9] {
+            let stem = RunKey::new("desk", seq).unwrap().file_stem();
+            service.seen.insert(stem.clone());
+            service.pending.insert(stem, seq + 1);
+        }
+        service.cursors.insert("desk".into(), 4);
+        service.save().unwrap();
+        assert_eq!(service.seen.len(), 1);
+        assert_eq!(service.pending.len(), 1);
+        assert!(
+            service
+                .seen
+                .contains(&RunKey::new("desk", 9).unwrap().file_stem())
+        );
+    }
+    #[test]
+    fn replies_are_dropped_after_five_failed_attempts() {
+        let (_dir, mut service) = service_fixture();
+        service
+            .outbox
+            .push_back((RunKey::new("desk", 4).unwrap(), reply(4, Status::Busy)));
+        script(&mut service, vec![Err(radio_client::NO_ANSWER.into()); 5]);
+        for _ in 0..4 {
+            assert!(service.flush().is_err());
+            assert_eq!(service.outbox.len(), 1);
+        }
+        assert!(service.flush().is_err());
+        assert!(service.outbox.is_empty());
+        assert!(service.attempts.is_empty());
+    }
+    #[test]
+    fn bounded_scan_posts_but_uncovered_claim_is_lost() {
+        let (_dir, mut service) = service_fixture();
+        let pages: Vec<_> = (0..SCAN_PAGES_MAX)
+            .map(|i| {
+                page(
+                    (1..=500)
+                        .map(|n| message(4 + (i * 500 + n) as u64, "plain"))
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut post_pages = pages.clone();
+        post_pages.push(accepted(6000));
+        script(&mut service, post_pages);
+        assert_eq!(
+            service
+                .radio
+                .post_once("desk", 4, &Post::Result(reply(4, Status::Busy)))
+                .unwrap(),
+            6000
+        );
+        assert_eq!(
+            service.radio.calls.lock().unwrap().len(),
+            SCAN_PAGES_MAX + 1
+        );
+        service.radio.calls.lock().unwrap().clear();
+        script(&mut service, pages);
+        assert!(!service.radio.wins("desk", 4, 6000).unwrap());
+        assert_eq!(service.radio.calls.lock().unwrap().len(), SCAN_PAGES_MAX);
+    }
+    #[test]
+    fn worker_panic_keeps_failed_reply_for_shutdown() {
+        let (_dir, mut service) = service_fixture();
+        let key = RunKey::new("desk", 4).unwrap();
+        let (_, outcome) = mpsc::channel();
+        let thread = thread::spawn(|| panic!("worker fixture"));
+        while !thread.is_finished() {
+            thread::yield_now();
+        }
+        service.worker = Some(Worker {
+            key,
+            outcome,
+            thread,
+        });
+        assert!(service.collect().is_err());
+        assert_eq!(service.outbox.front().unwrap().1.status, Status::Failed);
+    }
+    #[test]
+    fn shutdown_cancels_worker_after_grace() {
+        let (_dir, mut service) = service_fixture();
+        let cancel = service.cancel.clone();
+        let key = RunKey::new("desk", 4).unwrap();
+        let (sender, outcome) = mpsc::channel();
+        let worker_key = key.clone();
+        let thread = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            sender.send((worker_key, reply(4, Status::Failed))).unwrap();
+        });
+        service.worker = Some(Worker {
+            key,
+            thread,
+            outcome,
+        });
+        script(&mut service, vec![page(vec![]), accepted(8)]);
+        let start = Instant::now();
+        service
+            .shutdown_with_grace(
+                Duration::from_millis(50),
+                Duration::from_millis(1),
+                Duration::from_millis(10),
+            )
+            .unwrap();
+        assert!(service.cancel.load(Ordering::Relaxed));
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(service.outbox.is_empty());
+    }
+    #[test]
+    fn stop_answers_ready_and_waiting_busy() {
+        let (_dir, mut service) = service_fixture();
+        service.ready = Some(ready_job(&service));
+        let mut waiting = ready_job(&service);
+        waiting.key = RunKey::new("desk", 5).unwrap();
+        service.waiting.insert(waiting.key.file_stem(), waiting);
+        service.stop_unstarted();
+        assert!(service.ready.is_none());
+        assert!(service.waiting.is_empty());
+        assert_eq!(service.outbox.len(), 2);
+        assert!(
+            service
+                .outbox
+                .iter()
+                .all(|(_, post)| post.status == Status::Busy)
+        );
     }
     #[test]
     fn own_request_never_reaches_radio() {
@@ -1030,6 +1624,7 @@ match={action="pr.review",room="desk",from=[{host="desk",name="alex"},{host="des
         let (sender, outcome) = mpsc::channel();
         let worker_key = key.clone();
         service.worker = Some(Worker {
+            key: key.clone(),
             thread: thread::spawn(move || {
                 thread::sleep(Duration::from_millis(40));
                 sender.send((worker_key, reply(4, Status::Failed))).unwrap();
@@ -1096,6 +1691,7 @@ match={action="pr.review",room="desk",from=[{host="desk",name="alex"},{host="des
         });
         assert!(service.tick(&AtomicBool::new(true)).is_ok());
         assert!(service.worker.is_none());
-        assert!(service.ready.is_some());
+        assert!(service.ready.is_none());
+        assert_eq!(service.outbox.back().unwrap().1.status, Status::Busy);
     }
 }
