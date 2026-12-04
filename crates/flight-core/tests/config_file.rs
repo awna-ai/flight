@@ -94,6 +94,56 @@ fn folders() {
     }
 }
 #[test]
+fn state_folders() {
+    for (platform, xdg, want) in [
+        (Platform::MacOs, None, "/home/alex/.local/state/flight"),
+        (
+            Platform::MacOs,
+            Some("/xdg"),
+            "/home/alex/.local/state/flight",
+        ),
+        (
+            Platform::MacOs,
+            Some("relative"),
+            "/home/alex/.local/state/flight",
+        ),
+        (Platform::Linux, Some("/xdg"), "/xdg/flight"),
+        (Platform::Linux, None, "/home/alex/.local/state/flight"),
+        (Platform::Linux, Some(""), "/home/alex/.local/state/flight"),
+        (
+            Platform::Linux,
+            Some("relative"),
+            "/home/alex/.local/state/flight",
+        ),
+    ] {
+        assert_eq!(
+            state_dir_for(
+                platform,
+                Some("/home/alex".as_ref()),
+                xdg.map(std::ffi::OsStr::new)
+            )
+            .unwrap(),
+            PathBuf::from(want)
+        );
+    }
+    for platform in [Platform::MacOs, Platform::Linux] {
+        for home in [None, Some(""), Some("relative")] {
+            for xdg in [None, Some("/xdg")] {
+                assert_eq!(
+                    state_dir_for(
+                        platform,
+                        home.map(std::ffi::OsStr::new),
+                        xdg.map(std::ffi::OsStr::new)
+                    )
+                    .unwrap_err()
+                    .phrase(),
+                    "no home folder"
+                );
+            }
+        }
+    }
+}
+#[test]
 fn defaults_and_private_files() {
     let d = Folder::new("private");
     for m in [0o400, 0o600, 0o644, 0o640, 0o606, 0o4600] {

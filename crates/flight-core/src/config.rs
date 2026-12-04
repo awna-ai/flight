@@ -67,6 +67,32 @@ pub fn config_dir() -> Result<PathBuf, ConfigError> {
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
     )
 }
+/// Resolve the state folder from supplied values, without reading the environment.
+pub fn state_dir_for(
+    platform: Platform,
+    home: Option<&OsStr>,
+    xdg_state: Option<&OsStr>,
+) -> Result<PathBuf, ConfigError> {
+    let home = home
+        .map(Path::new)
+        .filter(|p| p.is_absolute())
+        .ok_or(ConfigError("no home folder"))?;
+    Ok(match platform {
+        Platform::MacOs => home.join(".local/state/flight"),
+        Platform::Linux => xdg_state
+            .map(Path::new)
+            .filter(|p| p.is_absolute())
+            .map_or_else(|| home.join(".local/state/flight"), |p| p.join("flight")),
+    })
+}
+/// Resolve the state folder from this process's environment.
+pub fn state_dir() -> Result<PathBuf, ConfigError> {
+    state_dir_for(
+        Platform::current(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+    )
+}
 /// Decode bounded TOML through the contract decoder and check runnable flights.
 pub fn parse_config(bytes: &[u8]) -> Result<Config, ConfigError> {
     if bytes.len() > CONFIG_MAX_BYTES {
