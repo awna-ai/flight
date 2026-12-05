@@ -193,6 +193,10 @@ fn broad_rules_warn_without_refusing() {
         "WebSearch",
         "WebFetch(example.com)",
         "WebSearch(query)",
+        "Monitor",
+        "PowerShell",
+        "WebBrowser",
+        "REPL",
     ]
     .map(str::to_string)
     .to_vec();
@@ -376,6 +380,34 @@ fn missing_command_warns() {
             "{text}"
         );
     }
+}
+#[test]
+fn dangling_command_symlink_warns() {
+    let home = Home::new();
+    home.ready();
+    let command = home.0.join("flight-claude");
+    std::os::unix::fs::symlink(home.0.join("missing"), &command).unwrap();
+    home.command(command.to_str().unwrap());
+    let out = home.run(&["check"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("  warning: the command is not there\n")
+    );
+}
+#[test]
+fn command_folder_warns() {
+    let home = Home::new();
+    home.ready();
+    home.command("/tmp");
+    let out = home.run(&["check"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("  warning: the command is not there\n")
+    );
 }
 #[test]
 fn refused_init_creates_no_folders() {

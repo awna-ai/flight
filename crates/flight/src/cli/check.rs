@@ -13,7 +13,7 @@ pub fn run(stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
     let mut code = 0;
     for (i, flight) in loaded.config.flight.iter().enumerate() {
         write_output(stdout, &heading(&flight.name, &flight.command[0]));
-        if std::fs::symlink_metadata(&flight.command[0]).is_err() {
+        if !std::fs::metadata(&flight.command[0]).is_ok_and(|metadata| metadata.is_file()) {
             write_output(stdout, "  warning: the command is not there\n");
         }
         match Path::new(&flight.command[0])
@@ -80,8 +80,10 @@ fn broad(rule: &str) -> Option<&'static str> {
         Some((tool, rest)) => (tool, Some(rest.strip_suffix(')')?)),
         None => (rule, None),
     };
+    let tool = tool.to_ascii_lowercase();
+    let tool = tool.as_str();
     let spec = spec.map(|value| value.trim_matches(|c: char| c.is_ascii_whitespace()));
-    if tool == "Bash" {
+    if matches!(tool, "bash" | "monitor" | "powershell") {
         return Some(
             if spec.is_none_or(|value| value.chars().all(|c| matches!(c, '*' | ':' | ' '))) {
                 "runs any shell command"
@@ -90,25 +92,44 @@ fn broad(rule: &str) -> Option<&'static str> {
             },
         );
     }
-    if matches!(tool, "WebFetch" | "WebSearch") {
+    if matches!(tool, "webfetch" | "websearch" | "webbrowser") {
         return Some("reaches the network, so content can leave with no hold");
+    }
+    if !matches!(
+        tool,
+        "read"
+            | "grep"
+            | "glob"
+            | "ls"
+            | "notebookread"
+            | "edit"
+            | "write"
+            | "multiedit"
+            | "notebookedit"
+            | "todowrite"
+    ) {
+        return Some("a tool this check does not know, so it is not inspected");
     }
     let spec = spec?;
     let home = spec.starts_with('~');
     let outside = spec.starts_with('/') || spec.split('/').any(|part| part == "..");
     match tool {
-        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" if home => {
+        "edit" | "write" | "multiedit" | "notebookedit" if home => {
             Some("writes in the home folder, where a provider's credentials live")
         }
-        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" if outside => {
+        "edit" | "write" | "multiedit" | "notebookedit" if outside => {
             Some("writes outside the working folder")
         }
-        "Read" | "Grep" | "Glob" | "LS" if home => {
+        "read" | "grep" | "glob" | "ls" | "notebookread" if home => {
             Some("reads the home folder, where a provider's credentials live")
         }
-        "Read" | "Grep" | "Glob" | "LS" if outside => Some("reads outside the working folder"),
-        "Read" | "Grep" | "Glob" | "LS" if credentials(spec) => Some("reads a credentials path"),
-        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" if credentials(spec) => {
+        "read" | "grep" | "glob" | "ls" | "notebookread" if outside => {
+            Some("reads outside the working folder")
+        }
+        "read" | "grep" | "glob" | "ls" | "notebookread" if credentials(spec) => {
+            Some("reads a credentials path")
+        }
+        "edit" | "write" | "multiedit" | "notebookedit" if credentials(spec) => {
             Some("writes a credentials path")
         }
         _ => None,
@@ -120,8 +141,20 @@ fn credentials(spec: &str) -> bool {
     parts.iter().any(|part| {
         matches!(
             *part,
-            ".ssh" | ".aws" | ".gnupg" | ".netrc" | ".docker" | ".kube"
-        ) || part.contains("credential")
+            ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".netrc"
+                | ".docker"
+                | ".kube"
+                | ".npmrc"
+                | ".pgpass"
+                | ".pypirc"
+        ) || part.starts_with(".env")
+            || part.starts_with("id_")
+            || part.ends_with(".pem")
+            || part.ends_with(".key")
+            || part.contains("credential")
             || part.contains("secret")
     }) || parts.windows(2).any(|pair| pair == [".config", "gh"])
 }
@@ -150,6 +183,10 @@ mod tests {
             "Bash(*:*)",
             "Bash(**)",
             "Bash(* *)",
+            "Monitor",
+            "Monitor(*)",
+            "PowerShell(*:*)",
+            "bash(*)",
         ] {
             assert_eq!(broad(rule), Some("runs any shell command"), "{rule}");
         }
@@ -161,7 +198,10 @@ mod tests {
                 &["Edit", "Write", "MultiEdit", "NotebookEdit"][..],
                 "writes",
             ),
-            (&["Read", "Grep", "Glob", "LS"][..], "reads"),
+            (
+                &["Read", "Grep", "Glob", "LS", "NotebookRead", "read"][..],
+                "reads",
+            ),
         ] {
             for tool in tools {
                 for (path, reason) in [
@@ -184,7 +224,7 @@ mod tests {
     }
     #[test]
     fn shell_and_network_rules() {
-        for rule in ["Bash(git diff:*)", "Bash(echo)"] {
+        for rule in ["Bash(git diff:*)", "Bash(echo)", "Monitor(tail -f log)"] {
             assert_eq!(
                 broad(rule),
                 Some("runs shell commands, which can reach past the allowlist"),
@@ -199,6 +239,9 @@ mod tests {
             "WebSearch",
             "WebFetch(example.com)",
             "WebSearch(query)",
+            "WebBrowser",
+            "WebBrowser(example.com)",
+            "WEBSEARCH",
         ] {
             assert_eq!(
                 broad(rule),
@@ -250,8 +293,48 @@ mod tests {
             "Read(src/**)",
             "Edit(src/a.rs)",
             "Read(src/.../file)",
+            "TodoWrite",
+            "NotebookRead(src/a)",
         ] {
             assert_eq!(broad(rule), None);
+        }
+    }
+    #[test]
+    fn more_credentials_names() {
+        for path in [
+            "src/.NPMRC",
+            "src/.PGPASS",
+            "src/.PYPIRC",
+            "src/.ENV",
+            "src/.Env.local",
+            "src/ID_rsa",
+            "src/client.PEM",
+            "src/client.KEY",
+        ] {
+            for (tool, reason) in [
+                ("Read", "reads a credentials path"),
+                ("NotebookRead", "reads a credentials path"),
+                ("Write", "writes a credentials path"),
+            ] {
+                assert_eq!(
+                    broad(&format!("{tool}({path})")),
+                    Some(reason),
+                    "{tool}: {path}"
+                );
+            }
+        }
+        for path in ["src/keyboard.rs", "src/identity.rs"] {
+            assert_eq!(broad(&format!("Read({path})")), None, "{path}");
+        }
+    }
+    #[test]
+    fn unknown_tools_warn() {
+        for rule in ["REPL", "Task", "Agent(x)", "Other", "Other(x)"] {
+            assert_eq!(
+                broad(rule),
+                Some("a tool this check does not know, so it is not inspected"),
+                "{rule}"
+            );
         }
     }
 }
