@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use std::ffi::OsString;
+use std::{ffi::OsString, io::Write};
 pub mod show;
 #[derive(Debug, PartialEq)]
 pub enum Command {
@@ -37,6 +37,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
                 limit = Some(n);
             }
             "--json" => return None,
+            _ if arg.starts_with('-') => return None,
             _ => pos.push(arg),
         }
     }
@@ -49,7 +50,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
             request["limit"] = json!(n);
         }
     } else if !(op == "held" && pos.is_empty()) {
-        if pos.len() != 2 || pos[0].is_empty() {
+        if pos.len() != 2 || !flight_core::contract::is_room_id(pos[0]) {
             return None;
         }
         request["room"] = json!(pos[0]);
@@ -58,28 +59,39 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
     Some(Command::Socket { request, json })
 }
 fn number(s: &str, max: u64) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if s.is_empty() || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     s.parse::<u64>().ok().filter(|n| (1..=max).contains(n))
 }
-pub fn dispatch(request: &Value, json: bool) -> u8 {
+pub fn write_output(writer: &mut dyn Write, text: &str) {
+    let _ = writer.write_all(text.as_bytes());
+    let _ = writer.flush();
+}
+fn render_to(
+    request: &Value,
+    answer: &Value,
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let (code, out, err) = show::render(request, answer, json);
+    write_output(stdout, &out);
+    write_output(stderr, &err);
+    code
+}
+pub fn dispatch(request: &Value, json: bool, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
     let state = match flight_core::config::state_dir() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("flight: {}", e.phrase());
+            write_output(stderr, &format!("flight: {}\n", e.phrase()));
             return 1;
         }
     };
     match crate::socket::call(&crate::socket::socket_path(&state), request) {
-        Ok(answer) => {
-            let (code, out, err) = show::render(request, &answer, json);
-            print!("{out}");
-            eprint!("{err}");
-            code
-        }
+        Ok(answer) => render_to(request, &answer, json, stdout, stderr),
         Err(phrase) => {
-            eprintln!("flight: {phrase}");
+            write_output(stderr, &format!("flight: {phrase}\n"));
             1
         }
     }
@@ -89,6 +101,46 @@ mod tests {
     use super::*;
     fn p(s: &str) -> Option<Command> {
         parse(s.split_whitespace().map(OsString::from))
+    }
+    #[test]
+    fn failing_writers_keep_answer_code() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        for (answer, expected) in [
+            (json!({"ok":true,"outcome":"posted"}), 0),
+            (json!({"ok":true,"outcome":"expired"}), 3),
+            (json!({"ok":false,"error":"no such held result"}), 1),
+        ] {
+            assert_eq!(
+                render_to(
+                    &json!({"op":"approve"}),
+                    &answer,
+                    false,
+                    &mut Broken,
+                    &mut Broken
+                ),
+                expected
+            );
+        }
+    }
+    #[test]
+    fn request_shapes() {
+        for op in ["held", "approve", "decline"] {
+            assert_eq!(
+                p(&format!("{op} desk 3")),
+                Some(Command::Socket {
+                    request: json!({"v":1,"op":op,"room":"desk","seq":3}),
+                    json: false
+                })
+            );
+        }
     }
     #[test]
     fn parsing() {
@@ -101,7 +153,6 @@ mod tests {
             "runs --json --limit 500",
             "held",
             "held --json desk 1",
-            "held -desk 1",
             "approve desk --json 9007199254740991",
             "decline desk 1",
         ] {
@@ -110,6 +161,13 @@ mod tests {
         for s in [
             "",
             "unknown",
+            "held -desk 1",
+            "held desk 007",
+            "approve desk 0001",
+            "runs --limit 007",
+            "held bad/room 1",
+            "held é 1",
+            "held desk -1",
             "held desk",
             "approve desk 0",
             "approve desk 9007199254740992",

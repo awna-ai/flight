@@ -57,8 +57,10 @@ fn fail(phrase: &str) -> ! {
 }
 fn main() -> std::process::ExitCode {
     use flight::cli::{self, Command};
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
     let Some(command) = cli::parse(std::env::args_os().skip(1)) else {
-        eprintln!("{}", cli::USAGE);
+        cli::write_output(&mut stderr, &format!("{}\n", cli::USAGE));
         return 2.into();
     };
     match command {
@@ -69,9 +71,11 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Command::Help => {
-            println!("{}", cli::USAGE);
+            cli::write_output(&mut stdout, &format!("{}\n", cli::USAGE));
             std::process::ExitCode::SUCCESS
         }
-        Command::Socket { request, json } => cli::dispatch(&request, json).into(),
+        Command::Socket { request, json } => {
+            cli::dispatch(&request, json, &mut stdout, &mut stderr).into()
+        }
     }
 }

@@ -42,9 +42,22 @@ pub fn ascii_json(v: &Value) -> String {
 fn escape(s: &str, block: bool) -> String {
     s.chars()
         .map(|c| {
+            // Unicode 16: Default_Ignorable_Code_Point union Cf, Zl and Zp.
+            // https://www.unicode.org/Public/16.0.0/ucd/DerivedCoreProperties.txt
+            // https://www.unicode.org/Public/16.0.0/ucd/extracted/DerivedGeneralCategory.txt
             let invisible = matches!(c,
-                '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}');
+                '\u{ad}' | '\u{34f}' | '\u{600}'..='\u{605}' | '\u{61c}'
+                | '\u{6dd}' | '\u{70f}' | '\u{890}'..='\u{891}' | '\u{8e2}'
+                | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}');
+            if c == '\\' {
+                return "\\\\".into();
+            }
             if (c.is_control() && !(block && c == '\n')) || invisible {
                 c.escape_unicode().to_string()
             } else {
@@ -152,6 +165,11 @@ fn text(req: &Value, a: &Value) -> Option<(u8, String, String)> {
         }
         "held" => {
             let r = a.get("item")?;
+            if r.get("room")?.as_str()? != req.get("room")?.as_str()?
+                || integer(r, "seq")? != integer(req, "seq")?
+            {
+                return None;
+            }
             for key in ["room", "seq", "flight", "action"] {
                 let value = if key == "seq" {
                     integer(r, key)?.to_string()
@@ -184,7 +202,7 @@ fn text(req: &Value, a: &Value) -> Option<(u8, String, String)> {
                         "{}:{} ({})\n",
                         string(c, "path")?,
                         integer(c, "line")?,
-                        string(c, "side")?.to_lowercase()
+                        escape_line(&c.get("side")?.as_str()?.to_lowercase())
                     );
                     out += &block(c.get("body")?.as_str()?);
                 }
@@ -222,6 +240,18 @@ mod tests {
     use super::*;
     #[test]
     fn escapes() {
+        for n in [
+            0xad, 0x34f, 0x61c, 0x115f, 0x17b4, 0x180b, 0x200b, 0x2028, 0x2060, 0x3164, 0xfe00,
+            0xfeff, 0xffa0, 0xfff0, 0x110bd, 0x110cd, 0x13430, 0x1bca0, 0x1d173, 0xe0000, 0x600,
+            0x6dd, 0x70f, 0x890, 0x8e2,
+        ] {
+            let c = char::from_u32(n).unwrap();
+            let expected = format!("\\u{{{n:x}}}");
+            assert_eq!(escape_line(&c.to_string()), expected, "{n:x}");
+            assert_eq!(escape_block(&c.to_string()), expected, "{n:x}");
+        }
+        assert_eq!(escape_line(r"\u{1b}"), r"\\u{1b}");
+
         assert_eq!(
             escape_line("\u{1b}[31mred\u{9b}\u{202e}\u{2066}\u{7f}\r\n\t"),
             "\\u{1b}[31mred\\u{9b}\\u{202e}\\u{2066}\\u{7f}\\u{d}\\u{a}\\u{9}"
@@ -232,6 +262,7 @@ mod tests {
     #[test]
     fn times() {
         for (n, s) in [
+            (4107542400, "2100-03-01 00:00:00Z"),
             (0, "1970-01-01 00:00:00Z"),
             (951782400, "2000-02-29 00:00:00Z"),
             (4102444799, "2099-12-31 23:59:59Z"),
@@ -350,6 +381,23 @@ mod record_tests {
         assert_eq!(render(&json!({"op":"runs"}),&run,false),(0,"desk 1  review  failed (refused)  started 1970-01-01 00:00:00Z  ended 1970-01-01 00:00:01Z  exit 2  signal 9\ndesk 2  review  started  started 1970-01-01 00:00:00Z\n".into(),String::new()));
         let item = json!({"room":"desk","seq":1,"flight":"review","action":"pr.review","repo":"example/widgets","pr":42,"head_commit":null,"held_at":0,"expires_at":1,"head_moved":true,"summary":"Reviewed.\u{1b}","comments":2,"review":{"body":"Looks good.\nFine.","comments":[{"path":"src/a.rs","line":1,"side":"LEFT","body":"One."},{"path":"src/b.rs","line":2,"side":"RIGHT","body":"Two."}]}});
         assert_eq!(render(&json!({"op":"held"}),&json!({"ok":true,"held":[item.clone()]}),false),(0,"desk 1  review  pr.review example/widgets#42  expires 1970-01-01 00:00:01Z  head moved  2 line comments\n  Reviewed.\\u{1b}\n".into(),String::new()));
-        assert_eq!(render(&json!({"op":"held","room":"desk"}),&json!({"ok":true,"item":item,"expires_at":1}),false),(0,"room: desk\nseq: 1\nflight: review\naction: pr.review\npull request: example/widgets#42\nhead commit: unknown\nheld at: 1970-01-01 00:00:00Z\nexpires: 1970-01-01 00:00:01Z\nhead moved: true\n\nsummary:\n  Reviewed.\\u{1b}\nreview:\n  Looks good.\n  Fine.\nsrc/a.rs:1 (left)\n  One.\nsrc/b.rs:2 (right)\n  Two.\n".into(),String::new()));
+        for req in [
+            json!({"op":"held","room":"other","seq":1}),
+            json!({"op":"held","room":"desk","seq":2}),
+        ] {
+            assert_eq!(
+                render(
+                    &req,
+                    &json!({"ok":true,"item":item.clone(),"expires_at":1}),
+                    false
+                ),
+                (
+                    1,
+                    String::new(),
+                    "flight: the companion's answer was not understood\n".into()
+                )
+            );
+        }
+        assert_eq!(render(&json!({"op":"held","room":"desk","seq":1}),&json!({"ok":true,"item":item,"expires_at":1}),false),(0,"room: desk\nseq: 1\nflight: review\naction: pr.review\npull request: example/widgets#42\nhead commit: unknown\nheld at: 1970-01-01 00:00:00Z\nexpires: 1970-01-01 00:00:01Z\nhead moved: true\n\nsummary:\n  Reviewed.\\u{1b}\nreview:\n  Looks good.\n  Fine.\nsrc/a.rs:1 (left)\n  One.\nsrc/b.rs:2 (right)\n  Two.\n".into(),String::new()));
     }
 }

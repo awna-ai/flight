@@ -366,13 +366,20 @@ fn cursor(path: &Path) -> u64 {
 
 #[test]
 fn usage() {
-    for args in [vec![], vec!["serve", "extra"], vec!["other"]] {
+    for args in [
+        vec![],
+        vec!["serve", "extra"],
+        vec!["other"],
+        vec!["runs", "--limit", "0"],
+        vec!["approve", "desk", "0"],
+        vec!["held", "desk"],
+    ] {
         let out = Command::new(env!("CARGO_BIN_EXE_flight"))
             .args(args)
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(2));
-        assert_eq!(out.stderr, b"usage: flight serve\n");
+        assert_eq!(out.stderr, format!("{}\n", flight::cli::USAGE).as_bytes());
         assert!(out.stdout.is_empty());
     }
 }
@@ -922,4 +929,26 @@ fn cli_socket_commands() {
         assert_eq!(out.stderr, b"flight: no such held result\n");
         companion.stop();
     }
+}
+
+#[test]
+fn cli_closed_stdout() {
+    let home = Home::new(true);
+    let options = home.setup(0, true, 10);
+    let state = options.state_dir.clone();
+    let companion = Companion::start(options);
+    ready(&state);
+    let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(reader);
+    let fd: std::os::fd::OwnedFd = writer.into();
+    let out = Command::new(env!("CARGO_BIN_EXE_flight"))
+        .arg("held")
+        .env("HOME", &home.path)
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .stdout(std::process::Stdio::from(fd))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    companion.stop();
 }
