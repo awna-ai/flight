@@ -351,15 +351,6 @@ impl Radio<'_> {
         }
         Ok(false)
     }
-    #[cfg(test)]
-    fn send(&self, room: &str, body: &str) -> Result<Response, String> {
-        let req = Request::Post {
-            room: room.into(),
-            author: self.me.clone(),
-            body: body.into(),
-        };
-        self.exchange(&req)
-    }
     fn send_reply(&self, room: &str, body: &str) -> Result<Response, String> {
         post_with(|request| self.exchange(request), &self.me, room, body).map_err(|error| {
             if error == REGISTRATION_REFUSED {
@@ -2030,7 +2021,7 @@ match={action="pr.review",room="desk",from=[{host="desk",name="alex"},{host="des
         let (_dir, mut service) = service_fixture();
         service.radio.deadline = Some(Instant::now());
         assert_eq!(
-            service.radio.send("desk", "body").unwrap_err(),
+            service.radio.send_reply("desk", "body").unwrap_err(),
             radio_client::NO_ANSWER
         );
     }

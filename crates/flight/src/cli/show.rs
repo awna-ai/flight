@@ -302,6 +302,30 @@ fn text(req: &Value, a: &Value) -> Option<(u8, String, String)> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn request_rendering() {
+        use serde_json::json;
+        let request = json!({"op":"request"});
+        assert_eq!(
+            render(&request, &json!({"ok":true,"room":"desk","seq":57}), false),
+            (0, "asked: desk 57\n".into(), String::new())
+        );
+        assert_eq!(
+            render(
+                &request,
+                &json!({"ok":true,"room":"desk\u{1b}","seq":57}),
+                false
+            )
+            .1,
+            "asked: desk\\u{1b} 57\n"
+        );
+        let answer = json!({"ok":false,"error":"not a configured room"});
+        let (code, out, err) = render(&request, &answer, true);
+        assert_eq!(code, 1);
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), answer);
+        assert!(err.is_empty());
+    }
+
     use super::*;
     #[test]
     fn escapes() {

@@ -337,6 +337,66 @@ fn write_answer(stream: &mut UnixStream, answer: &Answer) -> std::io::Result<()>
     }
     Ok(())
 }
+const ASKED_ANSWER_MAX_BYTES: usize = 3_145_728;
+#[allow(clippy::too_many_arguments)]
+fn request_op(
+    s: &Shared,
+    room: String,
+    to: String,
+    action: Action,
+    params: Params,
+    note: Option<String>,
+    post: impl FnOnce(&Member, &str, &str) -> Result<radio_client::Response, String>,
+) -> Result<Value, &'static str> {
+    if !is_room_id(&room) || !s.rooms.contains(&room) {
+        return Err("not a configured room");
+    }
+    if to == s.member {
+        return Err("a request to this companion");
+    }
+    let request_post = RequestPost {
+        to,
+        action,
+        params,
+        note,
+    };
+    let body = encode_post(&Post::Request(request_post.clone())).map_err(|e| e.phrase())?;
+    let _guard = s.asks_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let me = Member {
+        kind: "flight".into(),
+        name: s.member.clone(),
+    };
+    let answer = post(&me, &room, &body).map_err(|error| {
+        if error == crate::serve::REGISTRATION_REFUSED {
+            "Radio refused the request"
+        } else {
+            "Radio did not answer"
+        }
+    })?;
+    if !answer.ok {
+        return Err("Radio refused the request");
+    }
+    let seq = answer.seq.ok_or("Radio refused the request")?;
+    let asked_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    AskStore::new(&s.state)
+        .store(&Ask {
+            version: 1,
+            room: room.clone(),
+            seq,
+            to: request_post.to,
+            action: request_post.action,
+            repo: request_post.params.repo,
+            pr: request_post.params.pr,
+            note: request_post.note,
+            asked_at,
+            replies: vec![],
+        })
+        .map_err(|_| "the request was posted but could not be recorded")?;
+    Ok(json!({"room":room,"seq":seq}))
+}
 fn dispatch(s: &Shared, bytes: &[u8]) -> Result<Answer, &'static str> {
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(NOT_REQUEST);
@@ -362,57 +422,10 @@ fn dispatch(s: &Shared, bytes: &[u8]) -> Result<Answer, &'static str> {
             params,
             note,
             ..
-        } => {
-            if !is_room_id(&room) || !s.rooms.contains(&room) {
-                return Err("not a configured room");
-            }
-            if to == s.member {
-                return Err("a request to this companion");
-            }
-            let post = RequestPost {
-                to,
-                action,
-                params,
-                note,
-            };
-            let body = encode_post(&Post::Request(post.clone())).map_err(|e| e.phrase())?;
-            let _guard = s.asks_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let me = Member {
-                kind: "flight".into(),
-                name: s.member.clone(),
-            };
-            let answer =
-                crate::serve::post_as(&s.radio_socket, &me, &room, &body).map_err(|error| {
-                    if error == crate::serve::REGISTRATION_REFUSED {
-                        "Radio refused the request"
-                    } else {
-                        "Radio did not answer"
-                    }
-                })?;
-            if !answer.ok {
-                return Err("Radio refused the request");
-            }
-            let seq = answer.seq.ok_or("Radio refused the request")?;
-            let asked_at = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            AskStore::new(&s.state)
-                .store(&Ask {
-                    version: 1,
-                    room: room.clone(),
-                    seq,
-                    to: post.to,
-                    action: post.action,
-                    repo: post.params.repo,
-                    pr: post.params.pr,
-                    note: post.note,
-                    asked_at,
-                    replies: vec![],
-                })
-                .map_err(|_| "the request was posted but could not be recorded")?;
-            json!({"room":room,"seq":seq})
-        }
+        } => request_op(s, room, to, action, params, note, |me, room, body| {
+            crate::serve::post_as(&s.radio_socket, me, room, body)
+        })?,
+
         SocketRequest::Asked {
             limit, room, seq, ..
         } => {
@@ -424,7 +437,19 @@ fn dispatch(s: &Shared, bytes: &[u8]) -> Result<Answer, &'static str> {
                     if !(1..=500).contains(&limit) {
                         return Err(NOT_REQUEST);
                     }
-                    json!({"asked":store.list(limit)?})
+                    let mut asks = Vec::new();
+                    let mut bytes = 0;
+                    for ask in store.list(limit)? {
+                        let size = serde_json::to_vec(&ask)
+                            .map_err(|_| "the requests could not be read")?
+                            .len();
+                        if bytes + size > ASKED_ANSWER_MAX_BYTES {
+                            break;
+                        }
+                        bytes += size;
+                        asks.push(ask);
+                    }
+                    json!({"asked":asks})
                 }
                 (Some(room), Some(seq)) if limit.is_none() => {
                     let key = RunKey::new(&room, seq).map_err(|_| NOT_REQUEST)?;
@@ -644,6 +669,158 @@ mod tests {
             connection_cap: 4,
         };
         (dir, shared, rx)
+    }
+    #[test]
+    fn request_radio_paths() {
+        let (_dir, s, _rx) = fixture();
+        let run = |room: &str, answer| {
+            request_op(
+                &s,
+                room.into(),
+                "sam".into(),
+                Action::PrReview,
+                Params {
+                    repo: "example/widgets".into(),
+                    pr: 42,
+                },
+                Some("Please review.".into()),
+                answer,
+            )
+        };
+        for (answer, phrase) in [
+            (Err(radio_client::NO_ANSWER.into()), "Radio did not answer"),
+            (
+                Err(crate::serve::REGISTRATION_REFUSED.into()),
+                "Radio refused the request",
+            ),
+            (
+                Ok(serde_json::from_value(json!({"ok":false})).unwrap()),
+                "Radio refused the request",
+            ),
+            (
+                Ok(serde_json::from_value(json!({"ok":true})).unwrap()),
+                "Radio refused the request",
+            ),
+        ] {
+            assert_eq!(
+                run("desk", |_: &Member, _: &str, _: &str| answer),
+                Err(phrase)
+            );
+            assert!(AskStore::new(&s.state).list(50).unwrap().is_empty());
+        }
+    }
+    #[test]
+    fn request_success_and_record_failure() {
+        let (_dir, s, _rx) = fixture();
+        let run = || {
+            request_op(
+                &s,
+                "desk".into(),
+                "sam".into(),
+                Action::PrReview,
+                Params {
+                    repo: "example/widgets".into(),
+                    pr: 42,
+                },
+                Some("Please review.".into()),
+                |me, room, body| {
+                    assert_eq!(me.name, "alex");
+                    assert_eq!(room, "desk");
+                    assert!(body.contains("Please review."));
+                    Ok(serde_json::from_value(json!({"ok":true,"seq":57})).unwrap())
+                },
+            )
+        };
+        let folder = s.state.path().join("asked");
+        fs::DirBuilder::new().mode(0o755).create(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            run(),
+            Err("the request was posted but could not be recorded")
+        );
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(run().unwrap(), json!({"room":"desk","seq":57}));
+        let ask = AskStore::new(&s.state)
+            .get(&RunKey::new("desk", 57).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                ask.to,
+                ask.action,
+                ask.repo,
+                ask.pr,
+                ask.note,
+                ask.replies.len()
+            ),
+            (
+                "sam".into(),
+                Action::PrReview,
+                "example/widgets".into(),
+                42,
+                Some("Please review.".into()),
+                0
+            )
+        );
+        assert_eq!(
+            request_op(
+                &s,
+                "other".into(),
+                "sam".into(),
+                Action::PrReview,
+                Params {
+                    repo: "example/widgets".into(),
+                    pr: 42
+                },
+                None,
+                |_, _, _| panic!("must not post")
+            ),
+            Err("not a configured room")
+        );
+    }
+    #[test]
+    fn asked_answer_is_bounded() {
+        let (_dir, s, _rx) = fixture();
+        for seq in 1..=110 {
+            AskStore::new(&s.state)
+                .store(&Ask {
+                    version: 1,
+                    room: "desk".into(),
+                    seq,
+                    to: "sam".into(),
+                    action: Action::PrReview,
+                    repo: "example/widgets".into(),
+                    pr: 42,
+                    note: None,
+                    asked_at: seq,
+                    replies: (1..=8)
+                        .map(|seq| crate::asked::Reply {
+                            seq,
+                            host: "desk".into(),
+                            status: flight_core::contract::Status::Done,
+                            reason: None,
+                            summary: Some("x".repeat(4000)),
+                            link: None,
+                            at: 1,
+                        })
+                        .collect(),
+                })
+                .unwrap();
+        }
+        let answer = dispatch(&s, br#"{"v":1,"op":"asked","limit":500}"#).unwrap();
+        let value = serde_json::to_value(answer).unwrap();
+        let asks = value["asked"].as_array().unwrap();
+        assert!(asks.len() < 110);
+        assert!(
+            asks.iter()
+                .map(|a| serde_json::to_vec(a).unwrap().len())
+                .sum::<usize>()
+                <= 3_145_728
+        );
+        for (index, ask) in asks.iter().enumerate() {
+            assert_eq!(ask["seq"], 110 - index);
+        }
     }
     #[test]
     fn request_post_fits_socket_line() {

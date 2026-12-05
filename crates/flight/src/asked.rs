@@ -276,6 +276,25 @@ mod tests {
         assert!(s.get(&key(501)).unwrap().is_some());
     }
     #[test]
+    fn eviction_orders_time_then_sequence() {
+        let f = Folder::new();
+        let s = f.store();
+        s.private_folder().unwrap();
+        for n in 1..=500 {
+            let path = s.path(&key(n));
+            fs::write(
+                &path,
+                serde_json::to_vec(&ask(n, if n == 499 { 500 } else { 1000 - n })).unwrap(),
+            )
+            .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        s.store(&ask(501, 1001)).unwrap();
+        assert!(s.get(&key(499)).unwrap().is_none());
+        assert!(s.get(&key(500)).unwrap().is_some());
+        assert!(s.get(&key(1)).unwrap().is_some());
+    }
+    #[test]
     fn reply_author_duplicates_and_bound() {
         let f = Folder::new();
         let s = f.store();

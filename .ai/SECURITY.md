@@ -38,7 +38,7 @@ allowlist can't remove. The steps that build each are named by what they build; 
 | Runner → the person's command | `task.json` on standard input, the working folder, the environment | F1, F2, F3, F4, F5 | run tests (F1's spawn, F2, F3's folder and its removal on a failed, timed-out or refused run, F4, F5's result) |
 | The person's command → its provider | whatever the command does; for a ready-made command, the agent's CLI with the allowlist | F6 (ready-made only); gaps X1, X2, X8, X9, X14 | `argv` and `allowlist` tests; both commands' `end_to_end` tests |
 | The config and allowlist files → runner | flights, rooms, commands, allowlists | F16 | config tests (F16) |
-| Local processes → the companion's socket | `runs`, `held`, `approve`, `decline` | F17; gap X3 | `socket::tests::mode_and_path`, `wrong_uid_refused`, `same_uid_status`, `requests_refused`, `request_deadline` and `busy` |
+| Local processes → the companion's socket | `runs`, `held`, `approve`, `decline`, `request`, `asked` | F17; gap X3 | `socket::tests::mode_and_path`, `wrong_uid_refused`, `same_uid_status`, `requests_refused`, `request_deadline` and `busy` |
 | The provider's credentials on disk | a GitHub sign-in, a provider's own files | F3, F6 (the restricted-mode command only), F21; gaps X2, X5, X8 | not built |
 
 ## The floor: each rule as a testable control
@@ -93,6 +93,9 @@ Flight holds no secret. The table names what it touches.
   refused (F5); addressee, requester, parameter and load rules F10 to F13 and F20. `flight serve` reads only
   configured local rooms, starts at each room's last sequence number, and acts only on schema-checked requests
   addressed to its member.
+- **Replies to the person's asks** (`flight/result/1`): any member of a room the companion reads. Schema-checked
+  (F5); stored only from the `flight` member the ask named, at most 8 per ask and 500 asks, in a private folder;
+  printed escaped.
 - **Fetched content:** pull request text, diffs and CI logs, written by anyone who can open a pull request or push to
   one. Bounded (F5), labelled (F7), fenced by the ready-made commands (F8), and never executed (F18).
 - **The command's `result.json`:** model output, untrusted. Bounded and schema-checked (F5); line comments checked
@@ -155,7 +158,7 @@ Flight holds no secret. The table names what it touches.
 | X16 | **Each `gh` call has its own 120-second limit outside the run's time limit.** A `pr.review` or `pr.summarize` fetch makes up to three calls (six minutes) and a `ci.explain` fetch up to thirteen (about twenty-six minutes). Serve runs these fetches on its one worker without a cap on the whole fetch; stop cancels it. | A slow GitHub is not the command's time. | A cap on the whole fetch, if a slow fetch is seen to delay other requests. |
 | X17 | **A CI log can hold what a workflow printed, a secret GitHub didn't mask included.** It reaches the person's command, and through the model maybe the summary. | Flight can't tell a secret in a log from other text, and the log is what the action explains; held by default (F9) puts the person between the summary and the room. | never |
 | X18 | **Claims depend on one room home ordering the posts.** Two companions of one person reading rooms not homed together cannot agree on a claim order. | Network rooms are not taken yet. | Requester keys exist and network-room admission is designed. |
-| X19 | **Local room authors are self-declared.** Any process that can reach Radio's socket runs as the person and may post under any name. The `from` match is a same-user control, not an identity check. | Local processes already share the person's authority. | Requester keys exist. |
+| X19 | **Local room authors are self-declared.** Any process that can reach Radio's socket runs as the person and may post under any name. The `from` match is a same-user control, not an identity check. A reply to an ask is matched on the addressee's name only, not its host. | Local processes already share the person's authority. | Requester keys exist. |
 
 ## Who to tell
 
@@ -164,8 +167,8 @@ details, and the owners will reply with one.
 
 ## Change log
 
-- 2026-12-05: a local client can make serve post a request as the person’s member; the same-uid peer check is the boundary, and another member’s reply text is stored and printed escaped.
-
+- 2026-12-05: a local client can make serve post a request as the person’s member; the same-uid peer check is the
+  boundary, and another member’s reply text is stored and printed escaped.
 - 2026-12-05: the companion socket enforces F17 with private mode and a peer check before reading, bounds requests
   and connections, and serializes approve and decline with expiry; replies go through serve's outbox. X15 retains
   the late GitHub-write and removal-failure risks.

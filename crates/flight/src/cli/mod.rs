@@ -149,13 +149,7 @@ pub fn request(
         }
     };
     let Some(limit) = limit.filter(|_| answer.get("ok") == Some(&Value::Bool(true))) else {
-        return render_to(
-            request,
-            &answer,
-            json && answer.get("ok") == Some(&Value::Bool(true)),
-            stdout,
-            stderr,
-        );
+        return render_to(request, &answer, json, stdout, stderr);
     };
     let (Some(room), Some(seq)) = (
         answer.get("room").and_then(Value::as_str),
@@ -167,6 +161,7 @@ pub fn request(
         );
         return 1;
     };
+    show_asked(&answer, json, stdout, stderr);
     let poll_request = json!({"v":1,"op":"asked","room":room,"seq":seq});
     wait_for_reply(
         || crate::socket::call(&socket, &poll_request),
@@ -177,6 +172,11 @@ pub fn request(
         stdout,
         stderr,
     )
+}
+fn show_asked(answer: &Value, json: bool, stdout: &mut dyn Write, stderr: &mut dyn Write) {
+    if !json {
+        render_to(&json!({"op":"request"}), answer, false, stdout, stderr);
+    }
 }
 fn wait_for_reply(
     mut poll: impl FnMut() -> Result<Value, &'static str>,
@@ -586,6 +586,12 @@ mod request_tests {
         let elapsed = Cell::new(Duration::ZERO);
         let start = Instant::now();
         let (mut out, mut err) = (Vec::new(), Vec::new());
+        show_asked(
+            &json!({"ok":true,"room":"desk","seq":57}),
+            json,
+            &mut out,
+            &mut err,
+        );
         let code = wait_for_reply(
             || {
                 if replies.len() > 1 {
@@ -636,7 +642,7 @@ mod request_tests {
             ),
             (
                 0,
-                "taken\nheld\ndone\n  Fine.\n  link: https://github.com/example/widgets\n".into(),
+                "asked: desk 57\ntaken\nheld\ndone\n  Fine.\n  link: https://github.com/example/widgets\n".into(),
                 String::new()
             )
         );
@@ -644,13 +650,13 @@ mod request_tests {
             drive(vec![answer("held")], 3, false),
             (
                 5,
-                "held\n".into(),
+                "asked: desk 57\nheld\n".into(),
                 "flight: no final answer in time\n".into()
             )
         );
         assert_eq!(
             drive(vec![answer("not_taken")], 3, false),
-            (4, "not taken\n".into(), String::new())
+            (4, "asked: desk 57\nnot taken\n".into(), String::new())
         );
         assert_eq!(
             drive(
@@ -660,7 +666,7 @@ mod request_tests {
             ),
             (
                 1,
-                "taken\n".into(),
+                "asked: desk 57\ntaken\n".into(),
                 "flight: the companion is not running\n".into()
             )
         );

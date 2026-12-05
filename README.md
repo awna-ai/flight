@@ -39,7 +39,7 @@ expired, the pull request closed or its head moved. Exit 4 means a request was a
 (declined, not taken, busy or failed); exit 5 means `--wait` reached its time limit with no final answer.
 `--json` returns the whole socket answer.
 
-If Radio does not answer, the request may still have been posted; check `flight runs --asked` before asking again.
+If Radio does not answer, the request may still have been posted but is not recorded; read the room before asking again.
 
 ## Ready-made commands
 
