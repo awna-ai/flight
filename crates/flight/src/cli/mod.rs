@@ -7,7 +7,7 @@ pub enum Command {
     Help,
     Socket { request: Value, json: bool },
 }
-pub const USAGE: &str = "usage: flight serve\n       flight runs [--limit N] [--json]\n       flight held [<room> <seq>] [--json]\n       flight approve <room> <seq> [--json]\n       flight decline <room> <seq> [--json]\n       flight help";
+pub const USAGE: &str = "usage: flight serve\n       flight runs [--limit N] [--json]\n       flight held [[--] <room> <seq>] [--json]\n       flight approve [--] <room> <seq> [--json]\n       flight decline [--] <room> <seq> [--json]\n       flight help";
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
     let args: Vec<String> = args
         .into_iter()
@@ -28,9 +28,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
     let mut json = false;
     let mut limit = None;
     let mut pos = Vec::new();
+    let mut positional = false;
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            _ if positional => pos.push(arg),
+            "--" => positional = true,
             "--json" if !json => json = true,
             "--limit" if op == "runs" && limit.is_none() => {
                 let n = number(it.next()?, 500)?;
@@ -132,6 +135,27 @@ mod tests {
     }
     #[test]
     fn request_shapes() {
+        assert_eq!(
+            p("held -- -ops 1"),
+            Some(Command::Socket {
+                request: json!({"v":1,"op":"held","room":"-ops","seq":1}),
+                json: false
+            })
+        );
+        assert_eq!(
+            p("approve --json -- -ops 2"),
+            Some(Command::Socket {
+                request: json!({"v":1,"op":"approve","room":"-ops","seq":2}),
+                json: true
+            })
+        );
+        assert_eq!(
+            p("held -- -- 1"),
+            Some(Command::Socket {
+                request: json!({"v":1,"op":"held","room":"--","seq":1}),
+                json: false
+            })
+        );
         for op in ["held", "approve", "decline"] {
             assert_eq!(
                 p(&format!("{op} desk 3")),
@@ -155,12 +179,18 @@ mod tests {
             "held --json desk 1",
             "approve desk --json 9007199254740991",
             "decline desk 1",
+            "held -- -ops 1",
+            "approve --json -- -ops 2",
         ] {
             assert!(p(s).is_some(), "{s}");
         }
         for s in [
             "",
             "unknown",
+            "held -ops 1",
+            "held -- desk 1 --json",
+            "held -- desk 1 --limit",
+            "runs -- --limit 5",
             "held -desk 1",
             "held desk 007",
             "approve desk 0001",

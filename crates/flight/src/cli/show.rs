@@ -211,7 +211,7 @@ fn text(req: &Value, a: &Value) -> Option<(u8, String, String)> {
         "approve" => match a.get("outcome")?.as_str()? {
             "posted" => {
                 out = "posted".into();
-                if let Some(link) = a.get("link") {
+                if let Some(link) = a.get("link").filter(|v| !v.is_null()) {
                     out += &format!(": {}", escape_line(link.as_str()?));
                 }
                 out.push('\n');
@@ -307,6 +307,20 @@ mod rendering_tests {
                 0,
                 "posted: https://github.com/example/widgets\n",
                 "",
+            ),
+            (
+                "approve",
+                json!({"ok":true,"outcome":"posted","link":null}),
+                0,
+                "posted\n",
+                "",
+            ),
+            (
+                "approve",
+                json!({"ok":true,"outcome":"posted","link":5}),
+                1,
+                "",
+                "flight: the companion's answer was not understood\n",
             ),
             (
                 "approve",

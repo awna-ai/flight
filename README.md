@@ -27,9 +27,9 @@ needs its local daemon running to read requests and post replies.
 
 - `flight serve` runs the companion.
 - `flight runs [--limit N] [--json]` lists recent runs; N is 1 to 500.
-- `flight held [<room> <seq>] [--json]` lists held results or shows one in full.
-- `flight approve <room> <seq> [--json]` posts a held result when it is still eligible.
-- `flight decline <room> <seq> [--json]` removes a held result and replies in the room.
+- `flight held [[--] <room> <seq>] [--json]` lists held results or shows one in full.
+- `flight approve [--] <room> <seq> [--json]` posts a held result when it is still eligible.
+- `flight decline [--] <room> <seq> [--json]` removes a held result and replies in the room.
 
 `flight help`, `flight --help` and `flight -h` show usage. Exit codes are 0 for success,
 1 for failure, 2 for usage errors and 3 when approval did not post because the result
