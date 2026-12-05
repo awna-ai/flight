@@ -34,6 +34,31 @@ pub struct Records {
     state: PathBuf,
 }
 impl Records {
+    pub fn list(&self, limit: usize) -> Result<Vec<RunRecord>, RunError> {
+        let mut records = Vec::new();
+        let entries = match fs::read_dir(self.state.join("runs")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(records),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(key) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                .and_then(RunKey::from_file_stem)
+            else {
+                continue;
+            };
+            if let Ok(Some(record)) = self.get(&key) {
+                records.push(record);
+            }
+        }
+        records.sort_by_key(|record| std::cmp::Reverse((record.started, record.seq)));
+        records.truncate(limit);
+        Ok(records)
+    }
     pub fn new(state: &StateDir) -> Self {
         Self {
             state: state.path().to_owned(),

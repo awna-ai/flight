@@ -337,3 +337,51 @@ fn unfinished_skips_only_damaged_record() {
     assert!(records.unfinished().unwrap().is_empty());
     assert_eq!(records.damaged_count().unwrap(), 1);
 }
+
+#[test]
+fn list_orders_newest_then_sequence_and_limits() {
+    let t = Temp::new();
+    let state = t.state();
+    let records = Records::new(&state);
+    for (seq, started) in [(1, 200), (2, 100), (3, 200)] {
+        let key = RunKey::new("desk", seq).unwrap();
+        let record = records.begin(&key, "review", started).unwrap();
+        records.finish(&record, &ran(RunStatus::Done), 300).unwrap();
+    }
+    assert_eq!(
+        records
+            .list(50)
+            .unwrap()
+            .iter()
+            .map(|r| r.seq)
+            .collect::<Vec<_>>(),
+        vec![3, 1, 2]
+    );
+    assert_eq!(records.list(1).unwrap()[0].seq, 3);
+    assert!(records.list(0).unwrap().is_empty());
+}
+
+#[test]
+fn list_skips_damaged_and_unrelated_files() {
+    let t = Temp::new();
+    let state = t.state();
+    let records = Records::new(&state);
+    let key = RunKey::new("desk", 1).unwrap();
+    let record = records.begin(&key, "review", 100).unwrap();
+    fs::write(state.path().join("runs/r-6465736b-2.json"), "bad").unwrap();
+    fs::write(state.path().join("runs/unrelated.json"), "bad").unwrap();
+    assert_eq!(records.list(50).unwrap(), vec![record]);
+    assert_eq!(
+        fs::read(state.path().join("runs/r-6465736b-2.json")).unwrap(),
+        b"bad"
+    );
+}
+
+#[test]
+fn list_missing_runs_is_empty() {
+    let t = Temp::new();
+    let state = t.state();
+    let records = Records::new(&state);
+    fs::remove_dir(state.path().join("runs")).unwrap();
+    assert!(records.list(50).unwrap().is_empty());
+}
