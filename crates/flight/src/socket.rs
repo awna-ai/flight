@@ -291,13 +291,31 @@ fn read_line(
     }
 }
 fn write_answer(stream: &mut UnixStream, answer: &Answer) -> std::io::Result<()> {
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    let start = Instant::now();
     let mut bytes = serde_json::to_vec(answer)?;
     bytes.push(b'\n');
-    stream.write_all(&bytes)
+    let mut remaining = bytes.as_slice();
+    while !remaining.is_empty() {
+        let left = IO_TIMEOUT
+            .checked_sub(start.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or(std::io::ErrorKind::TimedOut)?;
+        stream.set_write_timeout(Some(left))?;
+        match stream.write(remaining) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => remaining = &remaining[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 fn dispatch(s: &Shared, bytes: &[u8]) -> Result<Answer, &'static str> {
-    let request: Request = serde_json::from_slice(bytes).map_err(|_| NOT_REQUEST)?;
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| NOT_REQUEST)?;
+    if !value.is_object() {
+        return Err(NOT_REQUEST);
+    }
+    let request = serde_json::from_value::<Request>(value).map_err(|_| NOT_REQUEST)?;
     let v = match &request {
         Request::Status { v }
         | Request::Runs { v, .. }
@@ -311,7 +329,7 @@ fn dispatch(s: &Shared, bytes: &[u8]) -> Result<Answer, &'static str> {
     let queue = HeldQueue::open(&s.state).map_err(|e| e.phrase())?;
     let fields = match request {
         Request::Status { .. } => {
-            let snap = s.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            let snap = s.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let running = snap
                 .running
                 .as_ref()
@@ -429,7 +447,8 @@ pub fn call(path: &Path, request: &Value) -> Result<Value, &'static str> {
         .map_err(|_| NO_ANSWER)?;
     let mut bytes = serde_json::to_vec(request).map_err(|_| NO_ANSWER)?;
     bytes.push(b'\n');
-    stream.write_all(&bytes).map_err(|_| NO_ANSWER)?;
+    // A server refusal may be readable even when it closes before accepting our write.
+    let _ = stream.write_all(&bytes);
     let line =
         read_line(&mut stream, 4 * 1024 * 1024, Duration::from_secs(150)).map_err(|_| NO_ANSWER)?;
     serde_json::from_slice(&line).map_err(|_| NO_ANSWER)
@@ -535,16 +554,30 @@ mod tests {
         );
     }
     #[test]
-    fn wrong_uid_refused() {
+    fn wrong_uid_refused_before_reading() {
         let (_dir, mut s, rx) = fixture();
         s.own_uid += 1;
+        s.request_deadline = IO_TIMEOUT;
+        let queue = HeldQueue::open(&s.state).unwrap();
+        queue.hold(&item()).unwrap();
         let path = socket_path(s.state.path());
         let _l = bind(&path, s).unwrap();
+        let mut stream = UnixStream::connect(&path).unwrap();
         assert_eq!(
-            call(&path, &json!({"v":1,"op":"status"})).unwrap(),
+            read_line(&mut stream, 4096, Duration::from_secs(2)).unwrap(),
+            b"{\"ok\":false,\"error\":\"refused: another user\"}\n"
+        );
+        assert_eq!(
+            call(&path, &json!({"v":1,"op":"approve","room":"desk","seq":7})).unwrap(),
             json!({"ok":false,"error":"refused: another user"})
         );
         assert!(rx.try_recv().is_err());
+        assert!(
+            queue
+                .get(&RunKey::new("desk", 7).unwrap())
+                .unwrap()
+                .is_some()
+        );
     }
     #[test]
     fn same_uid_status() {
@@ -799,7 +832,9 @@ mod tests {
     fn dispatch_checks_schema_and_version() {
         let (_dir, s, _rx) = fixture();
         for bytes in [
-            br#"{"v":1,"op":"status","extra":true}"#.as_slice(),
+            br#"["status",1]"#.as_slice(),
+            br#"["approve",1,"desk",7]"#,
+            br#"{"v":1,"op":"status","extra":true}"#,
             br#"{"op":"status"}"#,
             br#"{"v":1,"op":"held","room":"desk"}"#,
             br#"{"v":1,"op":"runs","limit":0}"#,
