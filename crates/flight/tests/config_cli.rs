@@ -126,7 +126,11 @@ fn init_private_and_check() {
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("  allow Read\n"));
-    assert!(!text.contains("warning:"));
+    assert!(
+        text.lines()
+            .filter(|line| line.starts_with("  warning:"))
+            .all(|line| line == "  warning: the command is not there")
+    );
 }
 #[test]
 fn init_never_overwrites() {
@@ -150,10 +154,20 @@ fn existing_allowlist_refuses() {
     mode(&home.dir(), 0o700);
     mode(&home.dir().join("allow"), 0o700);
     fs::write(home.dir().join("allow/pr-review.json"), b"keep").unwrap();
+    let listing = || {
+        let mut names = fs::read_dir(home.dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let before = listing();
     refused(
         home.init(),
         "a config file already exists; nothing was written",
     );
+    assert_eq!(listing(), before);
     assert!(!home.dir().join("flights.toml").exists());
 }
 #[test]
@@ -167,7 +181,21 @@ fn public_folder_refuses() {
 fn broad_rules_warn_without_refusing() {
     let home = Home::new();
     home.ready();
-    let mut rules = vec!["Bash".to_string(), "Bash(*)".into(), "Bash(:*)".into()];
+    let mut rules = [
+        "Bash",
+        "Bash(*)",
+        "Bash(:*)",
+        "Bash(*:*)",
+        "Bash(**)",
+        "Bash(* *)",
+        "Bash(git diff:*)",
+        "WebFetch",
+        "WebSearch",
+        "WebFetch(example.com)",
+        "WebSearch(query)",
+    ]
+    .map(str::to_string)
+    .to_vec();
     for tool in [
         "Edit",
         "Write",
@@ -178,7 +206,14 @@ fn broad_rules_warn_without_refusing() {
         "Glob",
         "LS",
     ] {
-        for spec in ["~/file", "/file", "src/../file"] {
+        for spec in [
+            "~/file",
+            "/file",
+            "src/../file",
+            " ~/file",
+            ".ssh/key",
+            "src/secret.txt",
+        ] {
             rules.push(format!("{tool}({spec})"));
         }
     }
@@ -263,7 +298,11 @@ fn no_allowlist_and_rule_order() {
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("  allowlist: allow/pr-review.json\n  allow Read(src/**)\n  allow Grep\n  deny Bash\n  ask Write\n"));
-    assert!(!text.contains("warning:"));
+    assert!(
+        text.lines()
+            .filter(|line| line.starts_with("  warning:"))
+            .all(|line| line == "  warning: the command is not there")
+    );
     let path = home.dir().join("flights.toml");
     let text = fs::read_to_string(&path)
         .unwrap()
@@ -320,4 +359,33 @@ fn invalid_init_writes_nothing() {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(out.stderr, format!("{}\n", flight::cli::USAGE).as_bytes());
     assert!(!home.dir().exists());
+}
+
+#[test]
+fn missing_command_warns() {
+    let home = Home::new();
+    home.ready();
+    for command in ["/missing/flight-claude", "/missing/other", "/bin/echo"] {
+        home.command(command);
+        let out = home.run(&["check"]);
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            text.contains("  warning: the command is not there\n"),
+            command != "/bin/echo",
+            "{text}"
+        );
+    }
+}
+#[test]
+fn refused_init_creates_no_folders() {
+    let home = Home::new();
+    fs::create_dir_all(home.dir()).unwrap();
+    mode(&home.dir(), 0o700);
+    std::os::unix::fs::symlink("missing", home.dir().join("flights.toml")).unwrap();
+    refused(
+        home.init(),
+        "a config file already exists; nothing was written",
+    );
+    assert!(!home.dir().join("allow").exists());
 }

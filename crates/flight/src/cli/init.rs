@@ -107,12 +107,12 @@ fn create(
     repos: &[String],
 ) -> Result<(String, String), &'static str> {
     let dir = config_dir().map_err(|error| error.phrase())?;
-    folder(&dir)?;
-    folder(&dir.join("allow"))?;
     let config = dir.join(CONFIG_FILE_NAME);
     let allow = dir.join("allow/pr-review.json");
     absent(&config)?;
     absent(&allow)?;
+    folder(&dir)?;
+    folder(&dir.join("allow"))?;
     let own_path = "the command's own path is unknown";
     let mut command = std::env::current_exe()
         .and_then(fs::canonicalize)

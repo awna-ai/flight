@@ -12,14 +12,10 @@ pub fn run(stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
     };
     let mut code = 0;
     for (i, flight) in loaded.config.flight.iter().enumerate() {
-        write_output(
-            stdout,
-            &format!(
-                "{}: {}\n",
-                escape_line(&flight.name),
-                escape_line(&flight.command[0])
-            ),
-        );
+        write_output(stdout, &heading(&flight.name, &flight.command[0]));
+        if std::fs::symlink_metadata(&flight.command[0]).is_err() {
+            write_output(stdout, "  warning: the command is not there\n");
+        }
         match Path::new(&flight.command[0])
             .file_name()
             .and_then(|name| name.to_str())
@@ -36,20 +32,17 @@ pub fn run(stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
                     }
                     Ok(checked) => {
                         if let Some(allow) = &flight.allow {
-                            write_output(stdout, &format!("  allowlist: {}\n", escape_line(allow)));
+                            write_output(stdout, &rule_line("allowlist:", allow));
                         }
                         let rules = checked.rules();
                         for (label, list) in ["allow", "deny", "ask"].into_iter().zip(rules) {
                             for rule in list {
-                                write_output(stdout, &format!("  {label} {}\n", escape_line(rule)));
+                                write_output(stdout, &rule_line(label, rule));
                             }
                         }
                         for rule in rules[0] {
                             if let Some(reason) = broad(rule) {
-                                write_output(
-                                    stdout,
-                                    &format!("  warning: {}: {reason}\n", escape_line(rule)),
-                                );
+                                write_output(stdout, &warning_line(rule, reason));
                             }
                         }
                     }
@@ -68,13 +61,37 @@ pub fn run(stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
     code
 }
 
+fn heading(name: &str, command: &str) -> String {
+    format!("{}: {}\n", escape_line(name), escape_line(command))
+}
+fn rule_line(label: &str, rule: &str) -> String {
+    format!("  {} {}\n", escape_line(label), escape_line(rule))
+}
+fn warning_line(rule: &str, reason: &str) -> String {
+    format!(
+        "  warning: {}: {}\n",
+        escape_line(rule),
+        escape_line(reason)
+    )
+}
+
 fn broad(rule: &str) -> Option<&'static str> {
     let (tool, spec) = match rule.split_once('(') {
         Some((tool, rest)) => (tool, Some(rest.strip_suffix(')')?)),
         None => (rule, None),
     };
-    if tool == "Bash" && matches!(spec, None | Some("*" | ":*")) {
-        return Some("runs any shell command");
+    let spec = spec.map(|value| value.trim_matches(|c: char| c.is_ascii_whitespace()));
+    if tool == "Bash" {
+        return Some(
+            if spec.is_none_or(|value| value.chars().all(|c| matches!(c, '*' | ':' | ' '))) {
+                "runs any shell command"
+            } else {
+                "runs shell commands, which can reach past the allowlist"
+            },
+        );
+    }
+    if matches!(tool, "WebFetch" | "WebSearch") {
+        return Some("reaches the network, so content can leave with no hold");
     }
     let spec = spec?;
     let home = spec.starts_with('~');
@@ -90,15 +107,50 @@ fn broad(rule: &str) -> Option<&'static str> {
             Some("reads the home folder, where a provider's credentials live")
         }
         "Read" | "Grep" | "Glob" | "LS" if outside => Some("reads outside the working folder"),
+        "Read" | "Grep" | "Glob" | "LS" if credentials(spec) => Some("reads a credentials path"),
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" if credentials(spec) => {
+            Some("writes a credentials path")
+        }
         _ => None,
     }
+}
+fn credentials(spec: &str) -> bool {
+    let lower = spec.to_ascii_lowercase();
+    let parts: Vec<_> = lower.split('/').collect();
+    parts.iter().any(|part| {
+        matches!(
+            *part,
+            ".ssh" | ".aws" | ".gnupg" | ".netrc" | ".docker" | ".kube"
+        ) || part.contains("credential")
+            || part.contains("secret")
+    }) || parts.windows(2).any(|pair| pair == [".config", "gh"])
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn printed_lines_escape_every_argument() {
+        let input = "\u{1b}\u{202e}\\";
+        for line in [
+            heading(input, input),
+            rule_line(input, input),
+            warning_line(input, input),
+        ] {
+            assert!(!line.contains('\u{1b}'), "raw escape");
+            assert!(!line.contains('\u{202e}'), "raw direction control");
+            assert_eq!(line.matches("\\\\").count(), 2, "backslashes: {line}");
+        }
+    }
+    #[test]
     fn broad_shell_rules() {
-        for rule in ["Bash", "Bash(*)", "Bash(:*)"] {
+        for rule in [
+            "Bash",
+            "Bash(*)",
+            "Bash(:*)",
+            "Bash(*:*)",
+            "Bash(**)",
+            "Bash(* *)",
+        ] {
             assert_eq!(broad(rule), Some("runs any shell command"), "{rule}");
         }
     }
@@ -131,13 +183,72 @@ mod tests {
         }
     }
     #[test]
+    fn shell_and_network_rules() {
+        for rule in ["Bash(git diff:*)", "Bash(echo)"] {
+            assert_eq!(
+                broad(rule),
+                Some("runs shell commands, which can reach past the allowlist"),
+                "{rule}"
+            );
+        }
+    }
+    #[test]
+    fn network_rules() {
+        for rule in [
+            "WebFetch",
+            "WebSearch",
+            "WebFetch(example.com)",
+            "WebSearch(query)",
+        ] {
+            assert_eq!(
+                broad(rule),
+                Some("reaches the network, so content can leave with no hold"),
+                "{rule}"
+            );
+        }
+    }
+    #[test]
+    fn credentials_and_spaces() {
+        for (tools, verb) in [
+            (&["Read", "Grep", "Glob", "LS"][..], "reads"),
+            (
+                &["Edit", "Write", "MultiEdit", "NotebookEdit"][..],
+                "writes",
+            ),
+        ] {
+            for tool in tools {
+                for path in [
+                    ".ssh/key",
+                    "src/.AWS/key",
+                    ".gnupg",
+                    ".netrc",
+                    ".docker/config",
+                    ".kube/config",
+                    ".config/GH/hosts",
+                    "src/credentials.json",
+                    "src/SECRET.txt",
+                ] {
+                    assert_eq!(
+                        broad(&format!("{tool}( \t{path} )")),
+                        Some(format!("{verb} a credentials path").as_str()),
+                        "{tool}: {path}"
+                    );
+                }
+            }
+        }
+        assert_eq!(broad("Read( ~/x)"), broad("Read(~/x)"));
+        assert_eq!(broad("Write( /x )"), broad("Write(/x)"));
+        assert_eq!(broad("Bash( :* )"), Some("runs any shell command"));
+        for path in ["src/.ssh-backup/key", "src/.config/other/gh", "src/file"] {
+            assert_eq!(broad(&format!("Read({path})")), None);
+        }
+    }
+    #[test]
     fn narrow_rules() {
         for rule in [
             "Read",
             "Read(src/**)",
-            "Bash(git diff:*)",
             "Edit(src/a.rs)",
-            "WebFetch",
             "Read(src/.../file)",
         ] {
             assert_eq!(broad(rule), None);
