@@ -763,3 +763,85 @@ fn damaged_record_does_not_stop_serve() {
         1
     );
 }
+
+#[test]
+fn companion_socket_lifecycle_replaces_stale_socket() {
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    let home = Home::new(true);
+    let options = home.setup(0, true, 10);
+    let path = flight::socket::socket_path(&options.state_dir);
+    drop(UnixListener::bind(&path).unwrap());
+    let mut companion = home.binary();
+    ready(&options.state_dir);
+    assert!(
+        wait_until(|| {
+            fs::metadata(&path).is_ok_and(|m| m.permissions().mode() & 0o777 == 0o600)
+        }),
+        "companion socket was not private"
+    );
+    let output = companion.stop();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(!path.exists(), "companion socket remained after stop");
+}
+
+fn companion_request(path: &Path, request: serde_json::Value) -> serde_json::Value {
+    flight::socket::call(path, &request).expect("companion socket did not answer")
+}
+
+#[test]
+fn approve_through_socket_posts_room_reply() {
+    socket_decision_posts_room_reply("approve", Status::Done);
+}
+
+#[test]
+fn decline_through_socket_posts_room_reply() {
+    socket_decision_posts_room_reply("decline", Status::Declined);
+}
+
+fn socket_decision_posts_room_reply(op: &str, expected: Status) {
+    let home = Home::new(true);
+    let options = home.setup(0, false, 10);
+    let state = options.state_dir.clone();
+    let companion = Companion::start(options);
+    ready(&state);
+    let seq = home.post(requester(), request("alex", "example/widgets"));
+    assert!(wait_until(|| home.has_status(seq, Status::Held)));
+    let socket = flight::socket::socket_path(&state);
+    let list = companion_request(&socket, serde_json::json!({"v":1,"op":"held"}));
+    assert_eq!(list["held"].as_array().unwrap().len(), 1);
+    let response = companion_request(
+        &socket,
+        serde_json::json!({"v":1,"op":op,"room":"desk","seq":seq}),
+    );
+    assert_eq!(response["ok"], true);
+    assert_eq!(
+        response["outcome"],
+        if op == "approve" {
+            "posted"
+        } else {
+            "declined"
+        }
+    );
+    assert!(wait_until(|| home.has_status(seq, expected)));
+    let results: Vec<_> = home
+        .posts(seq)
+        .into_iter()
+        .filter_map(|p| match p {
+            Post::Result(p) if p.status == expected => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].reason, None);
+    if op == "approve" {
+        assert_eq!(
+            results[0].link.as_deref(),
+            Some("https://github.com/example/widgets/pull/42#review")
+        );
+    }
+    let status = companion_request(&socket, serde_json::json!({"v":1,"op":"status"}));
+    assert_eq!(status["ok"], true);
+    assert!(status.as_object().unwrap().contains_key("running"));
+    assert_eq!(status["running"], serde_json::Value::Null);
+    companion.stop();
+}

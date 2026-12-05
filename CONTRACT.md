@@ -192,6 +192,49 @@ A held result waits in the state folder for at most 7 days. Approve refuses a cl
 A decline after a moved head is answered `declined` with reason `head_moved`; any other decline has no reason.
 An expired result is answered `declined` with reason `expired`. The working folder is deleted on post, decline or expiry.
 
+## The companion's socket
+
+A local client such as the CLI or a desktop app talks to serve through `<state>/flight.sock`, using the shared
+`socket_path` definition. It never reads or writes serve's state files. The socket is mode 0600 inside the 0700
+state folder. On every connection, before reading any byte, serve checks the peer credentials and serves only a
+peer with its own user id. It replaces a stale socket at start only while holding `serve.lock`, refuses another
+file type at that path, and removes the socket on stop.
+
+Each connection carries one compact JSON request object followed by a newline, and one JSON answer object
+followed by a newline; serve then closes it. The request is at most 4096 bytes including the newline. Reading it
+has a total 5-second deadline, re-armed with the remaining time, and writing the answer has a 5-second timeout.
+At most four connections run at once; another receives `busy`. A client bounds an answer at 4 MiB, uses a 5-second
+connect/write timeout and one 150-second read timeout for every operation. One full held item is bounded at 2 MiB.
+
+Every request requires integer `v: 1` and an `op` below. Unknown fields, unknown operations, missing fields,
+malformed JSON and invalid keys receive `not a request`; another version receives `unsupported version`.
+Room and sequence fields pass through `RunKey::new`: the room follows the room-id rule and the sequence is a
+positive JSON-safe integer. There is no confirmation on approve (decision D7).
+
+| Request | Answer on success |
+| --- | --- |
+| `{"v":1,"op":"status"}` | `{"ok":true,"protocol":1,"version":"<CARGO_PKG_VERSION>","member":"alex","rooms":1,"running":null,"waiting":0,"held":0}`. `rooms` counts configured rooms. An active `running` is `{"room":"desk","seq":12,"flight":"review"}`; idle always serializes as null. `waiting` counts the wait queue plus a ready job not yet started. `held` counts the held queue. |
+| `{"v":1,"op":"runs","limit":50}` | `{"ok":true,"runs":[<RunRecord>…]}`. `limit` is optional, defaults to 50 and must be 1 to 500. Records serialize exactly as `RunRecord`, newest first by `started`, then `seq`, both descending; damaged records are skipped. |
+| `{"v":1,"op":"held"}` | `{"ok":true,"held":[{"room":"desk","seq":12,"flight":"review","action":"pr.review","repo":"example/widgets","pr":42,"head_commit":"<pinned commit>","held_at":100,"expires_at":604900,"head_moved":false,"summary":"Reviewed.","comments":0}]}`. Order follows the held queue (room, then sequence, ascending). `expires_at` is saturating `held_at + HELD_MAX_SECS`; `comments` counts review line comments, or is zero without a review. The list contains no review body. |
+| `{"v":1,"op":"held","room":"desk","seq":12}` | `{"ok":true,"item":<HeldItem>,"expires_at":<n>}`. The item serializes exactly as `HeldItem`, including its review. A missing item receives `no such held result`. `room` and `seq` must both be present or both absent. |
+| `{"v":1,"op":"approve","room":"desk","seq":12}` | A posted result receives `{"ok":true,"outcome":"posted","link":"<review link>"}`, with `link` omitted when absent. An expired result receives `{"ok":true,"outcome":"expired"}`. A closed pull request receives `{"ok":true,"outcome":"closed"}`; a moved head receives `{"ok":true,"outcome":"head_moved"}`. Closed and moved-head items stay held, with the latter marked. |
+| `{"v":1,"op":"decline","room":"desk","seq":12}` | `{"ok":true,"outcome":"declined"}`. The held item is removed. A moved-head item produces a room result with reason `head_moved`; another decline has no reason. |
+
+Every answer always contains boolean `ok`. Every optional answer field is omitted when absent, except the idle
+`running` field, which is null. A failure contains only `{"ok":false,"error":"<fixed phrase>"}`. Fixed socket
+phrases are `refused: another user`, `not a request`, `unsupported version`, `request too long`, `took too long`,
+`busy` and `the companion is stopping`. Action and run failures pass through their existing fixed phrases,
+including `no such held result`; no input, path, room, request line, command output or environment value is echoed.
+The client reports `the companion is not running` for a refused connection or missing socket, and
+`the companion did not answer` for other failures.
+
+Approve, decline and serve's expiry hold one shared lock for the whole action. A second approve of a successfully
+removed item receives `no such held result`. Posted and expired approvals and successful declines queue the room
+reply through serve's outbox and its `Radio::post_once`; closed and moved-head outcomes queue nothing. If serve
+has stopped receiving replies, decline receives `the companion is stopping`; approve still answers its completed
+outcome because the GitHub write already happened. As with other undelivered replies at shutdown (D15), that room
+reply is lost. A late GitHub failure can still leave an accepted review held (gap X15).
+
 ## The pr.summarize action
 
 The runner fetches as for `pr.review` and writes nothing to GitHub. The room reply is the summary.

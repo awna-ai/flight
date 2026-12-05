@@ -1,3 +1,4 @@
+use crate::socket::{self, Snapshot};
 use flight_core::{
     actions::{ci_explain, pr_review, pr_summarize},
     config::{self, LoadedConfig},
@@ -22,7 +23,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -632,6 +633,10 @@ pub fn serve_with_cancel(
         let _ = service.shutdown(Duration::from_secs(30), options.poll);
         return Err(error);
     }
+    if let Err(error) = service.bind_socket() {
+        let _ = service.shutdown(Duration::from_secs(30), options.poll);
+        return Err(error);
+    }
     let mut failure = None;
     while !stop.load(Ordering::Relaxed) {
         if let Err(e) = service.tick(stop) {
@@ -666,6 +671,7 @@ struct Worker {
     thread: thread::JoinHandle<()>,
     outcome: mpsc::Receiver<(RunKey, ResultPost)>,
     key: RunKey,
+    flight: String,
 }
 struct Service<'a> {
     state: Arc<StateDir>,
@@ -690,6 +696,11 @@ struct Service<'a> {
     worker_gate: Option<Arc<std::sync::Barrier>>,
     outbox: VecDeque<(RunKey, ResultPost)>,
     expiry: Instant,
+    held_lock: Arc<Mutex<()>>,
+    snapshot: Arc<Mutex<Snapshot>>,
+    replies: mpsc::Receiver<(RunKey, ResultPost)>,
+    reply_sender: mpsc::Sender<(RunKey, ResultPost)>,
+    listener: Option<socket::Listener>,
 }
 impl<'a> Service<'a> {
     fn new(
@@ -701,6 +712,7 @@ impl<'a> Service<'a> {
     ) -> Result<Self, ServeError> {
         let records = Records::new(&state);
         let held = HeldQueue::open(&state).map_err(|e| ServeError::Fixed(e.phrase()))?;
+        let (reply_sender, replies) = mpsc::channel();
         Ok(Self {
             state: Arc::new(state),
             loaded: Arc::new(loaded),
@@ -724,7 +736,47 @@ impl<'a> Service<'a> {
             worker_gate: None,
             outbox: VecDeque::new(),
             expiry: Instant::now(),
+            held_lock: Arc::default(),
+            snapshot: Arc::default(),
+            replies,
+            reply_sender,
+            listener: None,
         })
+    }
+    fn publish_snapshot(&self) {
+        *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Snapshot {
+            running: self
+                .worker
+                .as_ref()
+                .map(|worker| (worker.key.clone(), worker.flight.clone())),
+            waiting: self.queue.len() + usize::from(self.ready.is_some()),
+        };
+    }
+    fn drain_replies(&mut self) {
+        while let Ok(item) = self.replies.try_recv() {
+            self.outbox.push_back(item);
+        }
+    }
+    fn bind_socket(&mut self) -> Result<(), ServeError> {
+        self.listener = Some(socket::bind(
+            &socket::socket_path(self.state.path()),
+            socket::Shared {
+                state: self.state.clone(),
+                env: self.env.clone(),
+                cancel: self.cancel.clone(),
+                held_lock: self.held_lock.clone(),
+                snapshot: self.snapshot.clone(),
+                replies: self.reply_sender.clone(),
+                member: self.loaded.config.member.clone(),
+                rooms: self.loaded.config.room.len(),
+                own_uid: config::effective_uid(),
+                #[cfg(test)]
+                request_deadline: Duration::from_secs(5),
+                #[cfg(test)]
+                connection_cap: 4,
+            },
+        )?);
+        Ok(())
     }
     fn save(&mut self) -> Result<(), ServeError> {
         save_cursors(self.state.path(), &self.cursors)?;
@@ -787,6 +839,10 @@ impl<'a> Service<'a> {
         poll: Duration,
         grace: Duration,
     ) -> Result<(), ServeError> {
+        if let Some(listener) = self.listener.take() {
+            listener.close();
+        }
+        self.drain_replies();
         self.stop_unstarted();
         let worker_deadline = Instant::now() + grace;
         let mut failure = None;
@@ -860,6 +916,7 @@ impl<'a> Service<'a> {
     fn collect(&mut self) -> Result<(), ServeError> {
         if self.worker.as_ref().is_some_and(|w| w.thread.is_finished()) {
             let worker = self.worker.take().expect("finished worker");
+            self.publish_snapshot();
             if worker.thread.join().is_err() {
                 self.outbox
                     .push_back((worker.key.clone(), reply(worker.key.seq(), Status::Failed)));
@@ -923,6 +980,7 @@ impl<'a> Service<'a> {
                 }
             };
         let key = job.key.clone();
+        let flight = self.loaded.config.flight[job.index].name.clone();
         let cancel = self.cancel.clone();
         let state = self.state.clone();
         let loaded = self.loaded.clone();
@@ -951,7 +1009,9 @@ impl<'a> Service<'a> {
             thread,
             outcome,
             key,
+            flight,
         });
+        self.publish_snapshot();
         Ok(())
     }
     fn message(&mut self, room: &str, msg: &Message) -> Result<(), ServeError> {
@@ -1052,6 +1112,12 @@ impl<'a> Service<'a> {
         Ok(())
     }
     fn tick(&mut self, stop: &AtomicBool) -> Result<(), ServeError> {
+        let result = self.tick_inner(stop);
+        self.publish_snapshot();
+        result
+    }
+    fn tick_inner(&mut self, stop: &AtomicBool) -> Result<(), ServeError> {
+        self.drain_replies();
         self.collect()?;
         self.flush_warn();
         if stop.load(Ordering::Relaxed) {
@@ -1061,10 +1127,18 @@ impl<'a> Service<'a> {
         self.next()?;
         self.start()?;
         if self.expiry.elapsed() >= Duration::from_secs(60) {
-            self.outbox.extend(
-                held::expire(&self.held, now()).map_err(|e| ServeError::Fixed(e.phrase()))?,
-            );
-            self.expiry = Instant::now();
+            let held_lock = self.held_lock.clone();
+            let guard = match held_lock.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if let Some(_guard) = guard {
+                self.outbox.extend(
+                    held::expire(&self.held, now()).map_err(|e| ServeError::Fixed(e.phrase()))?,
+                );
+                self.expiry = Instant::now();
+            }
             self.flush_warn();
         }
         let rooms: Vec<_> = self
@@ -1633,6 +1707,7 @@ match={action="pr.review",room="desk",from=[{host="desk",name="alex"},{host="des
             thread::yield_now();
         }
         service.worker = Some(Worker {
+            flight: "review".into(),
             key,
             outcome,
             thread,
@@ -1655,6 +1730,7 @@ match={action="pr.review",room="desk",from=[{host="desk",name="alex"},{host="des
             sender.send((worker_key, reply(4, Status::Failed))).unwrap();
         });
         service.worker = Some(Worker {
+            flight: "review".into(),
             key,
             thread,
             outcome,
@@ -1739,6 +1815,7 @@ match={action="pr.review",room="desk",from=[{host="desk",name="alex"},{host="des
         let (sender, outcome) = mpsc::channel();
         let worker_key = key.clone();
         service.worker = Some(Worker {
+            flight: "review".into(),
             key: key.clone(),
             thread: thread::spawn(move || {
                 thread::sleep(Duration::from_millis(40));

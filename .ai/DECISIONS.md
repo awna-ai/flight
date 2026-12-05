@@ -3,6 +3,27 @@
 The decisions this repo was founded on (2026-12-03). Newer decisions go above them. `SECURITY.md` holds the controls
 each one leads to.
 
+## 2026-12-05: D16. Serve answers a local socket; the CLI and a desktop app never touch its files
+
+Serve owns `<state>/flight.sock` for its lifetime, alongside its exclusive `serve.lock`. A local client reads
+status, run records and held results, and approves or declines through that socket, never through the files.
+Each connection carries one JSON request and one JSON answer, each newline-terminated. The request is bounded
+at 4096 bytes including its newline, with a total five-second read deadline; at most four connections run at once.
+The peer user id is checked before any byte is read. Only serve's own user is served, and the socket is 0600
+inside the 0700 state folder (F17).
+
+Approve and decline hold the same lock as expiry for the entire action. A second approve after successful
+removal finds no held item. The GitHub write uses serve's environment and cancellation flag; resulting room
+replies flow through serve's outbox and `Radio::post_once`. A closed pull request or moved head stays held and
+posts nothing. If shutdown loses the reply channel after approval, the already completed outcome is still
+answered; decline reports that the companion is stopping. Undelivered room replies follow D15's shutdown rule.
+There is no confirmation on approve: D7 already establishes that a command with an unrestricted shell can give
+any confirmation and write through its own GitHub sign-in.
+
+Stop closes the listener before waiting for the worker, then drains socket replies before flushing the outbox.
+The socket is removed on stop. Start replaces a stale socket only while serve holds its lock, and refuses a
+non-socket at its path. This serializes actions within one companion without removing X15's late-write risk.
+
 ## 2026-12-03: D15. One serve per computer, reading local rooms by cursor, claiming before it runs
 
 The companion keeps an exclusive lock on `serve.lock` for its lifetime, so a second serve using the same state

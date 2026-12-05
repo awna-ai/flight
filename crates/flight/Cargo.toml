@@ -18,3 +18,4 @@ flight-core = { path = "../flight-core" }
 radio-client = { git = "https://github.com/awna-ai/radio", rev = "09f499a6519ea4c0e92340d861a7ad294849c689" }
 serde_json = "1"
 libc = "=0.2.189"
+serde = { version = "1", features = ["derive"] }

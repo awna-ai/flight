@@ -15,6 +15,7 @@ dependencies = [
  "flight-core",
  "libc",
  "radio-client",
+ "serde",
  "serde_json",
 ]
 
