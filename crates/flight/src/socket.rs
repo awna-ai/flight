@@ -311,11 +311,10 @@ fn write_answer(stream: &mut UnixStream, answer: &Answer) -> std::io::Result<()>
     Ok(())
 }
 fn dispatch(s: &Shared, bytes: &[u8]) -> Result<Answer, &'static str> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| NOT_REQUEST)?;
-    if !value.is_object() {
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(NOT_REQUEST);
     }
-    let request = serde_json::from_value::<Request>(value).map_err(|_| NOT_REQUEST)?;
+    let request = serde_json::from_slice::<Request>(bytes).map_err(|_| NOT_REQUEST)?;
     let v = match &request {
         Request::Status { v }
         | Request::Runs { v, .. }
@@ -567,8 +566,10 @@ mod tests {
             read_line(&mut stream, 4096, Duration::from_secs(2)).unwrap(),
             b"{\"ok\":false,\"error\":\"refused: another user\"}\n"
         );
+        let _ = stream.write_all(b"{\"v\":1,\"op\":\"decline\",\"room\":\"desk\",\"seq\":7}\n");
+        assert!(matches!(stream.read(&mut [0; 1]), Ok(0) | Err(_)));
         assert_eq!(
-            call(&path, &json!({"v":1,"op":"approve","room":"desk","seq":7})).unwrap(),
+            call(&path, &json!({"v":1,"op":"decline","room":"desk","seq":7})).unwrap(),
             json!({"ok":false,"error":"refused: another user"})
         );
         assert!(rx.try_recv().is_err());
@@ -834,6 +835,8 @@ mod tests {
         for bytes in [
             br#"["status",1]"#.as_slice(),
             br#"["approve",1,"desk",7]"#,
+            br#"{"v":1,"op":"approve","room":"desk","seq":7,"seq":8}"#,
+            br#"{"v":1,"op":"status","op":"status"}"#,
             br#"{"v":1,"op":"status","extra":true}"#,
             br#"{"op":"status"}"#,
             br#"{"v":1,"op":"held","room":"desk"}"#,

@@ -202,12 +202,14 @@ file type at that path, and removes the socket on stop.
 
 Each connection carries one compact JSON request object followed by a newline, and one JSON answer object
 followed by a newline; serve then closes it. The request is at most 4096 bytes including the newline. Reading it
-has a total 5-second deadline, re-armed with the remaining time, and writing the answer has a 5-second timeout.
+has a total 5-second deadline, re-armed with the remaining time. Writing the answer also has one total 5-second
+deadline, re-armed with the time left.
 At most four connections run at once; another receives `busy`. A client bounds an answer at 4 MiB, uses a 5-second
 connect/write timeout and one 150-second read timeout for every operation. One full held item is bounded at 2 MiB.
 
 Every request requires integer `v: 1` and an `op` below. Unknown fields, unknown operations, missing fields,
-malformed JSON and invalid keys receive `not a request`; another version receives `unsupported version`.
+malformed JSON, invalid keys, a request that is not a JSON object, and a request with a duplicate key
+receive `not a request`; another version receives `unsupported version`.
 Room and sequence fields pass through `RunKey::new`: the room follows the room-id rule and the sequence is a
 positive JSON-safe integer. There is no confirmation on approve (decision D7).
 
@@ -226,7 +228,8 @@ phrases are `refused: another user`, `not a request`, `unsupported version`, `re
 `busy` and `the companion is stopping`. Action and run failures pass through their existing fixed phrases,
 including `no such held result`; no input, path, room, request line, command output or environment value is echoed.
 The client reports `the companion is not running` for a refused connection or missing socket, and
-`the companion did not answer` for other failures.
+still reads serve's answer when its own write fails. It reports `the companion did not answer` only when no
+answer can be read.
 
 Approve, decline and serve's expiry hold one shared lock for the whole action. A second approve of a successfully
 removed item receives `no such held result`. Posted and expired approvals and successful declines queue the room
