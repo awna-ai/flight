@@ -97,6 +97,43 @@ fn block(s: &str) -> String {
         .map(|line| format!("  {line}\n"))
         .collect()
 }
+pub(super) fn latest_reply(replies: &[Value]) -> Option<&Value> {
+    replies
+        .iter()
+        .max_by_key(|r| r.get("seq").and_then(Value::as_u64).unwrap_or(0))
+}
+pub(super) fn reply_status(reply: &Value) -> Option<String> {
+    let mut status = match reply.get("status")?.as_str()? {
+        "not_taken" => "not taken".to_owned(),
+        "taken" | "held" | "done" | "declined" | "busy" | "failed" => string(reply, "status")?,
+        _ => return None,
+    };
+    if let Some(reason) = reply.get("reason").filter(|v| !v.is_null()) {
+        let reason = reason.as_str()?;
+        status += &format!(
+            " ({})",
+            escape_line(if reason == "head_moved" {
+                "head moved"
+            } else {
+                reason
+            })
+        );
+    }
+    Some(status)
+}
+pub(super) fn reply_details(reply: &Value) -> Option<String> {
+    let mut out = String::new();
+    if reply.get("status")?.as_str()? == "done"
+        && let Some(summary) = reply.get("summary").filter(|v| !v.is_null())
+    {
+        out += &block(summary.as_str()?);
+    }
+    if let Some(link) = reply.get("link").filter(|v| !v.is_null()) {
+        out += &format!("  link: {}\n", escape_line(link.as_str()?));
+    }
+    Some(out)
+}
+
 fn text(req: &Value, a: &Value) -> Option<(u8, String, String)> {
     if !a.get("ok")?.as_bool()? {
         return Some((
@@ -108,6 +145,34 @@ fn text(req: &Value, a: &Value) -> Option<(u8, String, String)> {
     let mut out = String::new();
     let mut code = 0;
     match req.get("op")?.as_str()? {
+        "request" => out = format!("asked: {} {}\n", string(a, "room")?, integer(a, "seq")?),
+        "asked" => {
+            let rows = a.get("asked")?.as_array()?;
+            if rows.is_empty() {
+                out += "nothing asked\n";
+            }
+            for ask in rows {
+                let reply = latest_reply(ask.get("replies")?.as_array()?);
+                let status = match reply {
+                    Some(r) => reply_status(r)?,
+                    None => "no answer yet".into(),
+                };
+                out += &format!(
+                    "{} {}  {} {}#{}  to {}  asked {}  {}\n",
+                    string(ask, "room")?,
+                    integer(ask, "seq")?,
+                    string(ask, "action")?,
+                    string(ask, "repo")?,
+                    integer(ask, "pr")?,
+                    string(ask, "to")?,
+                    stamp(ask, "asked_at")?,
+                    status
+                );
+                if let Some(reply) = reply {
+                    out += &reply_details(reply)?;
+                }
+            }
+        }
         "runs" => {
             let rows = a.get("runs")?.as_array()?;
             if rows.is_empty() {
@@ -413,5 +478,45 @@ mod record_tests {
             );
         }
         assert_eq!(render(&json!({"op":"held","room":"desk","seq":1}),&json!({"ok":true,"item":item,"expires_at":1}),false),(0,"room: desk\nseq: 1\nflight: review\naction: pr.review\npull request: example/widgets#42\nhead commit: unknown\nheld at: 1970-01-01 00:00:00Z\nexpires: 1970-01-01 00:00:01Z\nhead moved: true\n\nsummary:\n  Reviewed.\\u{1b}\nreview:\n  Looks good.\n  Fine.\nsrc/a.rs:1 (left)\n  One.\nsrc/b.rs:2 (right)\n  Two.\n".into(),String::new()));
+    }
+}
+
+#[cfg(test)]
+mod asked_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn empty_asked() {
+        assert_eq!(
+            render(
+                &json!({"op":"asked"}),
+                &json!({"ok":true,"asked":[]}),
+                false
+            ),
+            (0, "nothing asked\n".into(), String::new())
+        );
+    }
+    #[test]
+    fn asked_rows_escape_and_latest() {
+        let mut ask = json!({"room":"desk","seq":57,"action":"pr.review","repo":"example/widgets","pr":42,"to":"sam","asked_at":0,"replies":[]});
+        let req = json!({"op":"asked"});
+        let prefix = "desk 57  pr.review example/widgets#42  to sam  asked 1970-01-01 00:00:00Z  ";
+        for (replies, suffix) in [
+            (json!([]), "no answer yet\n"),
+            (
+                json!([{"seq":2,"status":"done","summary":"Fine.\n\u{1b}[31m","link":"https://github.com/example/widgets"},{"seq":1,"status":"taken"}]),
+                "done\n  Fine.\n  \\u{1b}[31m\n  link: https://github.com/example/widgets\n",
+            ),
+            (
+                json!([{"seq":1,"status":"declined","reason":"head_moved"}]),
+                "declined (head moved)\n",
+            ),
+        ] {
+            ask["replies"] = replies;
+            let (code, out, err) = render(&req, &json!({"ok":true,"asked":[ask.clone()]}), false);
+            assert_eq!(code, 0);
+            assert!(err.is_empty());
+            assert_eq!(out, format!("{prefix}{suffix}"));
+        }
     }
 }

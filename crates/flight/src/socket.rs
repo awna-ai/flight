@@ -1,11 +1,13 @@
+use crate::asked::{Ask, AskStore};
 use crate::serve::{Environment, ServeError};
 use flight_core::{
-    contract::ResultPost,
+    contract::{Action, Params, Post, RequestPost, ResultPost, encode_post, is_room_id},
     gh::{GH_TIME_LIMIT, Gh},
     held::{self, Approval, HELD_MAX_SECS, HeldQueue},
     record::Records,
     run::{RunKey, StateDir},
 };
+use radio_client::Member;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -39,7 +41,9 @@ pub struct Shared {
     pub snapshot: Arc<Mutex<Snapshot>>,
     pub replies: mpsc::Sender<(RunKey, ResultPost)>,
     pub member: String,
-    pub rooms: usize,
+    pub rooms: Vec<String>,
+    pub radio_socket: PathBuf,
+    pub asks_lock: Arc<Mutex<()>>,
     pub own_uid: u32,
     #[cfg(test)]
     pub request_deadline: std::time::Duration,
@@ -51,7 +55,7 @@ pub struct Snapshot {
     pub running: Option<(RunKey, String)>,
     pub waiting: usize,
 }
-pub const REQUEST_MAX_BYTES: usize = 4096;
+pub const REQUEST_MAX_BYTES: usize = 8192;
 const REFUSED: &str = "refused: another user";
 const NOT_REQUEST: &str = "not a request";
 const VERSION: &str = "unsupported version";
@@ -65,7 +69,25 @@ const NOT_RUNNING: &str = "the companion is not running";
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum Request {
+enum SocketRequest {
+    Request {
+        v: u32,
+        room: String,
+        to: String,
+        action: Action,
+        params: Params,
+        #[serde(default, deserialize_with = "present_value")]
+        note: Option<String>,
+    },
+    Asked {
+        v: u32,
+        #[serde(default, deserialize_with = "present_value")]
+        limit: Option<usize>,
+        #[serde(default, deserialize_with = "present_value")]
+        room: Option<String>,
+        #[serde(default, deserialize_with = "present_value")]
+        seq: Option<u64>,
+    },
     Status {
         v: u32,
     },
@@ -88,6 +110,11 @@ enum Request {
         room: String,
         seq: u64,
     },
+}
+fn present_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 #[derive(Serialize)]
 struct Answer {
@@ -314,20 +341,100 @@ fn dispatch(s: &Shared, bytes: &[u8]) -> Result<Answer, &'static str> {
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(NOT_REQUEST);
     }
-    let request = serde_json::from_slice::<Request>(bytes).map_err(|_| NOT_REQUEST)?;
+    let request = serde_json::from_slice::<SocketRequest>(bytes).map_err(|_| NOT_REQUEST)?;
     let v = match &request {
-        Request::Status { v }
-        | Request::Runs { v, .. }
-        | Request::Held { v, .. }
-        | Request::Approve { v, .. }
-        | Request::Decline { v, .. } => *v,
+        SocketRequest::Request { v, .. }
+        | SocketRequest::Asked { v, .. }
+        | SocketRequest::Status { v }
+        | SocketRequest::Runs { v, .. }
+        | SocketRequest::Held { v, .. }
+        | SocketRequest::Approve { v, .. }
+        | SocketRequest::Decline { v, .. } => *v,
     };
     if v != 1 {
         return Err(VERSION);
     }
-    let queue = HeldQueue::open(&s.state).map_err(|e| e.phrase())?;
     let fields = match request {
-        Request::Status { .. } => {
+        SocketRequest::Request {
+            room,
+            to,
+            action,
+            params,
+            note,
+            ..
+        } => {
+            if !is_room_id(&room) || !s.rooms.contains(&room) {
+                return Err("not a configured room");
+            }
+            if to == s.member {
+                return Err("a request to this companion");
+            }
+            let post = RequestPost {
+                to,
+                action,
+                params,
+                note,
+            };
+            let body = encode_post(&Post::Request(post.clone())).map_err(|e| e.phrase())?;
+            let _guard = s.asks_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let me = Member {
+                kind: "flight".into(),
+                name: s.member.clone(),
+            };
+            let answer =
+                crate::serve::post_as(&s.radio_socket, &me, &room, &body).map_err(|error| {
+                    if error == crate::serve::REGISTRATION_REFUSED {
+                        "Radio refused the request"
+                    } else {
+                        "Radio did not answer"
+                    }
+                })?;
+            if !answer.ok {
+                return Err("Radio refused the request");
+            }
+            let seq = answer.seq.ok_or("Radio refused the request")?;
+            let asked_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            AskStore::new(&s.state)
+                .store(&Ask {
+                    version: 1,
+                    room: room.clone(),
+                    seq,
+                    to: post.to,
+                    action: post.action,
+                    repo: post.params.repo,
+                    pr: post.params.pr,
+                    note: post.note,
+                    asked_at,
+                    replies: vec![],
+                })
+                .map_err(|_| "the request was posted but could not be recorded")?;
+            json!({"room":room,"seq":seq})
+        }
+        SocketRequest::Asked {
+            limit, room, seq, ..
+        } => {
+            let _guard = s.asks_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let store = AskStore::new(&s.state);
+            match (room, seq) {
+                (None, None) => {
+                    let limit = limit.unwrap_or(50);
+                    if !(1..=500).contains(&limit) {
+                        return Err(NOT_REQUEST);
+                    }
+                    json!({"asked":store.list(limit)?})
+                }
+                (Some(room), Some(seq)) if limit.is_none() => {
+                    let key = RunKey::new(&room, seq).map_err(|_| NOT_REQUEST)?;
+                    json!({"ask":store.get(&key)?.ok_or("no such request")?})
+                }
+                _ => return Err(NOT_REQUEST),
+            }
+        }
+        SocketRequest::Status { .. } => {
+            let queue = HeldQueue::open(&s.state).map_err(|e| e.phrase())?;
             let snap = s.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let running = snap
                 .running
@@ -337,55 +444,59 @@ fn dispatch(s: &Shared, bytes: &[u8]) -> Result<Answer, &'static str> {
                 "protocol": 1,
                 "version": env!("CARGO_PKG_VERSION"),
                 "member": s.member,
-                "rooms": s.rooms,
+                "rooms": s.rooms.len(),
                 "running": running,
                 "waiting": snap.waiting,
                 "held": queue.list().map_err(|e| e.phrase())?.len()
             })
         }
-        Request::Runs { limit, .. } => {
+        SocketRequest::Runs { limit, .. } => {
             let limit = limit.unwrap_or(50);
             if !(1..=500).contains(&limit) {
                 return Err(NOT_REQUEST);
             }
             json!({"runs":Records::new(&s.state).list(limit).map_err(|e|e.phrase())?})
         }
-        Request::Held { room, seq, .. } => match (room, seq) {
-            (None, None) => {
-                let items: Vec<_> = queue
-                    .list()
-                    .map_err(|e| e.phrase())?
-                    .into_iter()
-                    .map(|i| {
-                        json!({
-                            "room": i.room,
-                            "seq": i.seq,
-                            "flight": i.flight,
-                            "action": i.action,
-                            "repo": i.repo,
-                            "pr": i.pr,
-                            "head_commit": i.head_commit,
-                            "held_at": i.held_at,
-                            "expires_at": i.held_at.saturating_add(HELD_MAX_SECS),
-                            "head_moved": i.head_moved,
-                            "summary": i.summary,
-                            "comments": i.review.as_ref().map_or(0, |r| r.comments.len())
+        SocketRequest::Held { room, seq, .. } => {
+            let queue = HeldQueue::open(&s.state).map_err(|e| e.phrase())?;
+            match (room, seq) {
+                (None, None) => {
+                    let items: Vec<_> = queue
+                        .list()
+                        .map_err(|e| e.phrase())?
+                        .into_iter()
+                        .map(|i| {
+                            json!({
+                                "room": i.room,
+                                "seq": i.seq,
+                                "flight": i.flight,
+                                "action": i.action,
+                                "repo": i.repo,
+                                "pr": i.pr,
+                                "head_commit": i.head_commit,
+                                "held_at": i.held_at,
+                                "expires_at": i.held_at.saturating_add(HELD_MAX_SECS),
+                                "head_moved": i.head_moved,
+                                "summary": i.summary,
+                                "comments": i.review.as_ref().map_or(0, |r| r.comments.len())
+                            })
                         })
-                    })
-                    .collect();
-                json!({"held":items})
+                        .collect();
+                    json!({"held":items})
+                }
+                (Some(room), Some(seq)) => {
+                    let key = RunKey::new(&room, seq).map_err(|_| NOT_REQUEST)?;
+                    let item = queue
+                        .get(&key)
+                        .map_err(|e| e.phrase())?
+                        .ok_or("no such held result")?;
+                    json!({"expires_at":item.held_at.saturating_add(HELD_MAX_SECS),"item":item})
+                }
+                _ => return Err(NOT_REQUEST),
             }
-            (Some(room), Some(seq)) => {
-                let key = RunKey::new(&room, seq).map_err(|_| NOT_REQUEST)?;
-                let item = queue
-                    .get(&key)
-                    .map_err(|e| e.phrase())?
-                    .ok_or("no such held result")?;
-                json!({"expires_at":item.held_at.saturating_add(HELD_MAX_SECS),"item":item})
-            }
-            _ => return Err(NOT_REQUEST),
-        },
-        Request::Approve { room, seq, .. } => {
+        }
+        SocketRequest::Approve { room, seq, .. } => {
+            let queue = HeldQueue::open(&s.state).map_err(|e| e.phrase())?;
             let key = RunKey::new(&room, seq).map_err(|_| NOT_REQUEST)?;
             let _guard = s.held_lock.lock().unwrap_or_else(|e| e.into_inner());
             let gh = Gh::with_cancel(s.env.as_ref(), GH_TIME_LIMIT, &s.cancel);
@@ -410,7 +521,8 @@ fn dispatch(s: &Shared, bytes: &[u8]) -> Result<Answer, &'static str> {
                 Approval::HeadMoved => json!({"outcome":"head_moved"}),
             }
         }
-        Request::Decline { room, seq, .. } => {
+        SocketRequest::Decline { room, seq, .. } => {
+            let queue = HeldQueue::open(&s.state).map_err(|e| e.phrase())?;
             let key = RunKey::new(&room, seq).map_err(|_| NOT_REQUEST)?;
             let _guard = s.held_lock.lock().unwrap_or_else(|e| e.into_inner());
             let post = held::decline(&queue, &key).map_err(|e| e.phrase())?;
@@ -524,12 +636,81 @@ mod tests {
             snapshot: Arc::new(Mutex::new(Snapshot::default())),
             replies,
             member: "alex".into(),
-            rooms: 1,
+            rooms: vec!["desk".into()],
+            radio_socket: dir.0.join("radio.sock"),
+            asks_lock: Arc::default(),
             own_uid: flight_core::config::effective_uid(),
             request_deadline: std::time::Duration::from_millis(200),
             connection_cap: 4,
         };
         (dir, shared, rx)
+    }
+    #[test]
+    fn request_post_fits_socket_line() {
+        use flight_core::contract::{Action, Params, Post, RequestPost, encode_post};
+        let mut post = RequestPost {
+            to: "sam".into(),
+            action: Action::PrReview,
+            params: Params {
+                repo: "example/widgets".into(),
+                pr: 42,
+            },
+            note: Some(String::new()),
+        };
+        let base = encode_post(&Post::Request(post.clone())).unwrap().len();
+        let remaining = 4096 - base;
+        post.note = Some(format!(
+            "{}{}",
+            "\"".repeat(remaining / 2),
+            "x".repeat(remaining % 2)
+        ));
+        assert_eq!(
+            encode_post(&Post::Request(post.clone())).unwrap().len(),
+            4096
+        );
+        let request = json!({"v":1,"op":"request","room":"d".repeat(64),"to":post.to,"action":post.action,"params":post.params,"note":post.note});
+        assert_eq!(REQUEST_MAX_BYTES, 8192);
+        let mut line = serde_json::to_vec(&request).unwrap();
+        line.push(b'\n');
+        assert!(line.len() <= REQUEST_MAX_BYTES);
+    }
+    #[test]
+    fn request_and_asked_validation() {
+        let (_dir, s, _rx) = fixture();
+        let request = json!({"v":1,"op":"request","room":"desk","to":"sam","action":"pr.review","params":{"repo":"example/widgets","pr":42}});
+        for (field, value, error) in [
+            ("room", json!("other"), "not a configured room"),
+            ("room", json!("bad/room"), "not a configured room"),
+            ("to", json!("alex"), "a request to this companion"),
+            ("note", Value::Null, "not a request"),
+            ("note", json!("x".repeat(3073)), "the note is too long"),
+        ] {
+            let mut request = request.clone();
+            request[field] = value;
+            assert_eq!(
+                dispatch(&s, &serde_json::to_vec(&request).unwrap()).err(),
+                Some(error)
+            );
+        }
+        for request in [
+            json!({"v":1,"op":"asked","limit":null}),
+            json!({"v":1,"op":"asked","room":null,"seq":null}),
+            json!({"v":1,"op":"asked","room":"desk","seq":1,"limit":null}),
+            json!({"v":1,"op":"asked","limit":0}),
+            json!({"v":1,"op":"asked","limit":501}),
+            json!({"v":1,"op":"asked","room":"desk"}),
+            json!({"v":1,"op":"asked","seq":1}),
+            json!({"v":1,"op":"asked","room":"desk","seq":1,"limit":1}),
+        ] {
+            assert_eq!(
+                dispatch(&s, &serde_json::to_vec(&request).unwrap()).err(),
+                Some(NOT_REQUEST)
+            );
+        }
+        assert_eq!(
+            dispatch(&s, br#"{"v":1,"op":"asked","room":"desk","seq":1}"#).err(),
+            Some("no such request")
+        );
     }
     #[test]
     fn mode_and_path() {
@@ -629,7 +810,7 @@ mod tests {
             json!({"ok":false,"error":"unsupported version"})
         );
         assert_eq!(
-            raw(&path, &vec![b'x'; 4097]),
+            raw(&path, &vec![b'x'; REQUEST_MAX_BYTES + 1]),
             json!({"ok":false,"error":"request too long"})
         );
     }

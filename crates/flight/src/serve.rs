@@ -1,3 +1,4 @@
+use crate::asked::AskStore;
 use crate::socket::{self, Snapshot};
 use flight_core::{
     actions::{ci_explain, pr_review, pr_summarize},
@@ -209,6 +210,49 @@ struct Radio<'a> {
     #[cfg(test)]
     calls: Arc<std::sync::Mutex<Vec<Request>>>,
 }
+pub(crate) const REGISTRATION_REFUSED: &str = "Radio refused the registration";
+pub(crate) fn register_request(me: &Member) -> Request {
+    Request::Register {
+        app: "flight".into(),
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        members: vec![me.clone()],
+    }
+}
+fn post_with(
+    mut exchange: impl FnMut(&Request) -> Result<Response, String>,
+    me: &Member,
+    room: &str,
+    body: &str,
+) -> Result<Response, String> {
+    let request = Request::Post {
+        room: room.into(),
+        author: me.clone(),
+        body: body.into(),
+    };
+    let answer = exchange(&request)?;
+    if !answer.ok && answer.error.as_deref() == Some("not a member") {
+        let registered =
+            exchange(&register_request(me)).map_err(|_| radio_client::NO_ANSWER.to_owned())?;
+        if !registered.ok {
+            return Err(REGISTRATION_REFUSED.into());
+        }
+        return exchange(&request);
+    }
+    Ok(answer)
+}
+pub(crate) fn post_as(
+    socket: &Path,
+    me: &Member,
+    room: &str,
+    body: &str,
+) -> Result<Response, String> {
+    post_with(
+        |request| radio_client::request(socket, request),
+        me,
+        room,
+        body,
+    )
+}
 impl Radio<'_> {
     fn exchange(&self, req: &Request) -> Result<Response, String> {
         #[cfg(test)]
@@ -247,13 +291,9 @@ impl Radio<'_> {
         Ok(answer)
     }
     fn register(&self) -> Result<(), ServeError> {
-        self.request(&Request::Register {
-            app: "flight".into(),
-            app_version: env!("CARGO_PKG_VERSION").into(),
-            members: vec![self.me.clone()],
-        })
-        .map(|_| ())
-        .map_err(|_| ServeError::Fixed("Radio refused the registration"))
+        self.request(&register_request(&self.me))
+            .map(|_| ())
+            .map_err(|_| ServeError::Fixed("Radio refused the registration"))
     }
     fn read(&self, room: &str, since: u64) -> Result<Vec<Message>, ServeError> {
         let mut messages = self
@@ -311,6 +351,7 @@ impl Radio<'_> {
         }
         Ok(false)
     }
+    #[cfg(test)]
     fn send(&self, room: &str, body: &str) -> Result<Response, String> {
         let req = Request::Post {
             room: room.into(),
@@ -320,13 +361,13 @@ impl Radio<'_> {
         self.exchange(&req)
     }
     fn send_reply(&self, room: &str, body: &str) -> Result<Response, String> {
-        let answer = self.send(room, body)?;
-        if !answer.ok && answer.error.as_deref() == Some("not a member") {
-            self.register()
-                .map_err(|_| radio_client::NO_ANSWER.to_owned())?;
-            return self.send(room, body);
-        }
-        Ok(answer)
+        post_with(|request| self.exchange(request), &self.me, room, body).map_err(|error| {
+            if error == REGISTRATION_REFUSED {
+                radio_client::NO_ANSWER.into()
+            } else {
+                error
+            }
+        })
     }
     fn post_once(&self, room: &str, after: u64, post: &Post) -> Result<u64, ServeError> {
         let body = encode_post(post).map_err(|e| ServeError::Fixed(e.phrase()))?;
@@ -697,6 +738,7 @@ struct Service<'a> {
     outbox: VecDeque<(RunKey, ResultPost)>,
     expiry: Instant,
     held_lock: Arc<Mutex<()>>,
+    asks_lock: Arc<Mutex<()>>,
     snapshot: Arc<Mutex<Snapshot>>,
     replies: mpsc::Receiver<(RunKey, ResultPost)>,
     reply_sender: mpsc::Sender<(RunKey, ResultPost)>,
@@ -737,6 +779,7 @@ impl<'a> Service<'a> {
             outbox: VecDeque::new(),
             expiry: Instant::now(),
             held_lock: Arc::default(),
+            asks_lock: Arc::default(),
             snapshot: Arc::default(),
             replies,
             reply_sender,
@@ -768,7 +811,15 @@ impl<'a> Service<'a> {
                 snapshot: self.snapshot.clone(),
                 replies: self.reply_sender.clone(),
                 member: self.loaded.config.member.clone(),
-                rooms: self.loaded.config.room.len(),
+                rooms: self
+                    .loaded
+                    .config
+                    .room
+                    .iter()
+                    .map(|room| room.id.clone())
+                    .collect(),
+                radio_socket: self.radio.socket.clone(),
+                asks_lock: self.asks_lock.clone(),
                 own_uid: config::effective_uid(),
                 #[cfg(test)]
                 request_deadline: Duration::from_secs(5),
@@ -1018,7 +1069,23 @@ impl<'a> Service<'a> {
         if msg.kind != "post" || msg.author == self.radio.me {
             return Ok(());
         }
-        let Ok(Some(Post::Request(request))) = decode_post(&msg.body) else {
+        let decoded = decode_post(&msg.body);
+        if let Ok(Some(Post::Result(result))) = &decoded {
+            let _guard = self.asks_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(key) = RunKey::new(room, result.request) {
+                let at = (msg.sent_at.floor().max(0.0) as u64).min(now());
+                let _ = AskStore::new(&self.state).add_reply(
+                    &key,
+                    &msg.author,
+                    &msg.author_host,
+                    msg.seq,
+                    result,
+                    at,
+                );
+            }
+            return Ok(());
+        }
+        let Ok(Some(Post::Request(request))) = decoded else {
             return Ok(());
         };
         let key = RunKey::new(room, msg.seq)?;
@@ -1438,6 +1505,126 @@ match={action="pr.review",room="desk",from=[{host="desk",name="alex"},{host="des
                 .filter(|r| matches!(r, Request::Post { .. }))
                 .count(),
             1
+        );
+    }
+    #[test]
+    fn records_asked_replies_without_running_requests() {
+        let (_dir, mut service) = service_fixture();
+        let store = AskStore::new(&service.state);
+        let key = RunKey::new("desk", 4).unwrap();
+        store
+            .store(&crate::asked::Ask {
+                version: 1,
+                room: "desk".into(),
+                seq: 4,
+                to: "sam".into(),
+                action: Action::PrReview,
+                repo: "example/widgets".into(),
+                pr: 42,
+                note: None,
+                asked_at: 0,
+                replies: vec![],
+            })
+            .unwrap();
+        let mut msg = message(
+            8,
+            &encode_post(&Post::Result(reply(4, Status::Held))).unwrap(),
+        );
+        msg.author.name = "sam".into();
+        msg.author_host = "desk".into();
+        msg.sent_at = 12.9;
+        service.message("desk", &msg).unwrap();
+        let ask = store.get(&key).unwrap().unwrap();
+        assert_eq!(ask.replies.len(), 1);
+        assert_eq!(ask.replies[0].seq, 8);
+        assert_eq!(ask.replies[0].host, "desk");
+        assert_eq!(ask.replies[0].at, 12);
+        assert_eq!(ask.replies[0].status, Status::Held);
+        for (seq, name, kind) in [(9, "robin", "flight"), (10, "sam", "other")] {
+            msg.seq = seq;
+            msg.author.name = name.into();
+            msg.author.kind = kind.into();
+            service.message("desk", &msg).unwrap();
+        }
+        assert_eq!(store.get(&key).unwrap().unwrap().replies.len(), 1);
+        msg.author.name = "sam".into();
+        msg.author.kind = "flight".into();
+        msg.seq = 11;
+        msg.sent_at = -1.5;
+        service.message("desk", &msg).unwrap();
+        msg.seq = 12;
+        msg.sent_at = (now() + 1000) as f64;
+        let before = now();
+        service.message("desk", &msg).unwrap();
+        let ask = store.get(&key).unwrap().unwrap();
+        assert_eq!(ask.replies[1].at, 0);
+        assert!((before..=now()).contains(&ask.replies[2].at));
+        assert!(service.outbox.is_empty());
+        assert!(service.pending.is_empty());
+        assert!(service.ready.is_none());
+        assert!(service.radio.calls.lock().unwrap().is_empty());
+        fs::set_permissions(
+            service.state.path().join("asked"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        msg.seq = 13;
+        assert_eq!(service.message("desk", &msg), Ok(()));
+        assert!(service.outbox.is_empty());
+    }
+    #[test]
+    fn registration_transport_failure_keeps_uncertain_reply_retry() {
+        let (_dir, mut service) = service_fixture();
+        script(
+            &mut service,
+            vec![
+                Ok(Response {
+                    error: Some("not a member".into()),
+                    ..Response::default()
+                }),
+                Err(radio_client::NOT_RUNNING.into()),
+            ],
+        );
+        assert_eq!(
+            service.radio.send_reply("desk", "body").unwrap_err(),
+            radio_client::NO_ANSWER
+        );
+        assert_eq!(service.radio.calls.lock().unwrap().len(), 2);
+    }
+    #[test]
+    fn posting_retries_only_a_definite_membership_refusal() {
+        let (_dir, mut service) = service_fixture();
+        for answer in [
+            Err(radio_client::NO_ANSWER.into()),
+            Ok(Response {
+                error: Some("refused".into()),
+                ..Response::default()
+            }),
+            accepted(8),
+        ] {
+            script(&mut service, vec![answer]);
+            let _ = service.radio.send_reply("desk", "body");
+            assert_eq!(service.radio.calls.lock().unwrap().len(), 1);
+            service.radio.calls.lock().unwrap().clear();
+        }
+        script(
+            &mut service,
+            vec![
+                Ok(Response {
+                    error: Some("not a member".into()),
+                    ..Response::default()
+                }),
+                Ok(Response::default()),
+            ],
+        );
+        assert_eq!(
+            service.radio.send_reply("desk", "body").unwrap_err(),
+            radio_client::NO_ANSWER
+        );
+        let calls = service.radio.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            matches!(&calls[1], Request::Register { app, members, .. } if app == "flight" && members == &vec![service.radio.me.clone()])
         );
     }
     #[test]

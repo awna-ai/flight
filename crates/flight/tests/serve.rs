@@ -952,3 +952,163 @@ fn cli_closed_stdout() {
     assert_eq!(out.status.code(), Some(0));
     companion.stop();
 }
+
+fn asking_options(home: &Home) -> Options {
+    let options = home.setup(20, true, 10);
+    let file = options.config_dir.join("flights.toml");
+    let text =
+        fs::read_to_string(&file)
+            .unwrap()
+            .replacen("member = \"alex\"", "member = \"sam\"", 1);
+    fs::write(file, text).unwrap();
+    options
+}
+fn answering_options(home: &Home) -> Options {
+    let options = home.setup(21, false, 10);
+    let file = options.config_dir.join("flights.toml");
+    let text = fs::read_to_string(&file)
+        .unwrap()
+        .replace("name = \"sam\"", "name = \"robin\"");
+    fs::write(file, text).unwrap();
+    options
+}
+fn request_args() -> Vec<&'static str> {
+    vec![
+        "request",
+        "pr.review",
+        "--to",
+        "alex",
+        "--room",
+        "desk",
+        "--repo",
+        "example/widgets",
+        "--pr",
+        "42",
+    ]
+}
+#[test]
+fn cli_request_without_companion() {
+    let home = Home::new(false);
+    let out = cli(&home, &request_args());
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stderr, b"flight: the companion is not running\n");
+}
+#[test]
+fn cli_request_wait_and_asked() {
+    let home = Home::new(true);
+    let a = asking_options(&home);
+    let b = answering_options(&home);
+    let a_state = a.state_dir.clone();
+    let b_state = b.state_dir.clone();
+    let one = Companion::start(a);
+    let two = Companion::start(b);
+    ready(&a_state);
+    assert!(wait_until(|| flight::socket::socket_path(&a_state).exists()));
+    ready(&b_state);
+    let mut args = request_args();
+    args.extend(["--wait", "--timeout", "1"]);
+    let out = cli(&home, &args);
+    assert_eq!(out.status.code(), Some(4));
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .ends_with("not taken\n")
+    );
+    let out = cli(&home, &["runs", "--asked"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout).unwrap().contains("not taken"));
+    let requests: Vec<_> = home
+        .messages()
+        .into_iter()
+        .filter(|m| {
+            m.author
+                == Member {
+                    kind: "flight".into(),
+                    name: "sam".into(),
+                }
+        })
+        .filter(|m| matches!(contract::decode_post(&m.body), Ok(Some(Post::Request(_)))))
+        .collect();
+    assert_eq!(requests.len(), 1);
+    one.stop();
+    two.stop();
+}
+#[test]
+fn cli_request_ignores_other_reply() {
+    let home = Home::new(true);
+    let a = asking_options(&home);
+    let a_state = a.state_dir.clone();
+    let one = Companion::start(a);
+    ready(&a_state);
+    assert!(wait_until(|| flight::socket::socket_path(&a_state).exists()));
+    let out = cli(&home, &request_args());
+    assert_eq!(out.status.code(), Some(0));
+    let seq = home
+        .messages()
+        .into_iter()
+        .find(|m| matches!(contract::decode_post(&m.body), Ok(Some(Post::Request(_)))))
+        .unwrap()
+        .seq;
+    let robin = Member {
+        kind: "flight".into(),
+        name: "robin".into(),
+    };
+    home.register(vec![robin.clone()]);
+    home.post(
+        robin,
+        Post::Result(contract::ResultPost {
+            request: seq,
+            status: Status::Done,
+            reason: None,
+            summary: Some("Completed.".into()),
+            link: None,
+        }),
+    );
+    assert!(wait_until(|| cursor(&a_state.join("cursors.json")) > seq));
+    let b = answering_options(&home);
+    fs::write(
+        b.state_dir.join("cursors.json"),
+        br#"{"version":1,"rooms":{"desk":0}}"#,
+    )
+    .unwrap();
+    mode(&b.state_dir.join("cursors.json"), 0o600);
+    let two = Companion::start(b);
+    assert!(wait_until(|| {
+        let out = cli(&home, &["runs", "--asked", "--json"]);
+        let a: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        a["asked"][0]["replies"]
+            .as_array()
+            .is_some_and(|r| r.len() == 1 && r[0]["status"] == "not_taken")
+    }));
+    one.stop();
+    two.stop();
+}
+#[test]
+fn cli_request_note_bound_posts_nothing() {
+    let home = Home::new(true);
+    let options = asking_options(&home);
+    let state = options.state_dir.clone();
+    let one = Companion::start(options);
+    ready(&state);
+    assert!(wait_until(|| flight::socket::socket_path(&state).exists()));
+    let before = home.messages();
+    let mut post = request("alex", "example/widgets");
+    let Post::Request(ref mut p) = post else {
+        unreachable!()
+    };
+    p.note = Some(String::new());
+    let base = contract::encode_post(&post).unwrap().len();
+    let spare = 4096 - base;
+    let note = format!(
+        "{}{}x",
+        "\"".repeat(spare / 2),
+        if spare % 2 == 1 { "x" } else { "" }
+    );
+    let mut args = request_args();
+    args.extend(["--note", &note]);
+    let out = cli(&home, &args);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.stderr, b"flight: the post is larger than 4 KiB\n");
+    assert_eq!(home.messages(), before);
+    one.stop();
+}

@@ -74,6 +74,15 @@ fn main() -> std::process::ExitCode {
             cli::write_output(&mut stdout, &format!("{}\n", cli::USAGE));
             std::process::ExitCode::SUCCESS
         }
+        Command::Request {
+            request,
+            json,
+            wait,
+        } => {
+            let mut stdout = std::io::stdout().lock();
+            let mut stderr = std::io::stderr().lock();
+            cli::request(&request, json, wait, &mut stdout, &mut stderr).into()
+        }
         Command::Socket { request, json } => {
             let mut stdout = std::io::stdout().lock();
             let mut stderr = std::io::stderr().lock();

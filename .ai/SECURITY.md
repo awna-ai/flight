@@ -164,6 +164,8 @@ details, and the owners will reply with one.
 
 ## Change log
 
+- 2026-12-05: a local client can make serve post a request as the person’s member; the same-uid peer check is the boundary, and another member’s reply text is stored and printed escaped.
+
 - 2026-12-05: the companion socket enforces F17 with private mode and a peer check before reading, bounds requests
   and connections, and serializes approve and decline with expiry; replies go through serve's outbox. X15 retains
   the late GitHub-write and removal-failure risks.

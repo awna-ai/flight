@@ -201,7 +201,7 @@ peer with its own user id. It replaces a stale socket at start only while holdin
 file type at that path, and removes the socket on stop.
 
 Each connection carries one compact JSON request object followed by a newline, and one JSON answer object
-followed by a newline; serve then closes it. The request is at most 4096 bytes including the newline. Reading it
+followed by a newline; serve then closes it. The request is at most 8192 bytes including the newline. Reading it
 has a total 5-second deadline, re-armed with the remaining time. Writing the answer also has one total 5-second
 deadline, re-armed with the time left.
 At most four connections run at once; another receives `busy`. A client bounds an answer at 4 MiB, uses a 5-second
@@ -217,6 +217,8 @@ positive JSON-safe integer. There is no confirmation on approve (decision D7).
 | --- | --- |
 | `{"v":1,"op":"status"}` | `{"ok":true,"protocol":1,"version":"<CARGO_PKG_VERSION>","member":"alex","rooms":1,"running":null,"waiting":0,"held":0}`. `rooms` counts configured rooms. An active `running` is `{"room":"desk","seq":12,"flight":"review"}`; idle always serializes as null. `waiting` counts the wait queue plus a ready job not yet started. `held` counts the held queue. |
 | `{"v":1,"op":"runs","limit":50}` | `{"ok":true,"runs":[<RunRecord>…]}`. `limit` is optional, defaults to 50 and must be 1 to 500. Records serialize exactly as `RunRecord`, newest first by `started`, then `seq`, both descending; damaged records are skipped. |
+| `{"v":1,"op":"request","room":"desk","to":"sam","action":"pr.review","params":{"repo":"example/widgets","pr":42}}` | `{"ok":true,"room":"desk","seq":57}`. Optional `note` must be omitted or a string, never null. The room must be configured and the addressee must differ from this companion. Errors include `not a configured room`, `a request to this companion`, the contract's fixed phrases, `Radio refused the request`, `Radio did not answer` and `the request was posted but could not be recorded`. |
+| `{"v":1,"op":"asked","limit":50}` or `{"v":1,"op":"asked","room":"desk","seq":57}` | `{"ok":true,"asked":[<Ask>…]}` or `{"ok":true,"ask":<Ask>}`. The list defaults to 50, accepts 1 to 500, and orders by asked time then sequence, newest first. Room and sequence must both be present or absent; a lookup cannot have a limit. Missing requests receive `no such request`. Damaged records are skipped. |
 | `{"v":1,"op":"held"}` | `{"ok":true,"held":[{"room":"desk","seq":12,"flight":"review","action":"pr.review","repo":"example/widgets","pr":42,"head_commit":"<pinned commit>","held_at":100,"expires_at":604900,"head_moved":false,"summary":"Reviewed.","comments":0}]}`. Order follows the held queue (room, then sequence, ascending). `expires_at` is saturating `held_at + HELD_MAX_SECS`; `comments` counts review line comments, or is zero without a review. The list contains no review body. |
 | `{"v":1,"op":"held","room":"desk","seq":12}` | `{"ok":true,"item":<HeldItem>,"expires_at":<n>}`. The item serializes exactly as `HeldItem`, including its review. A missing item receives `no such held result`. `room` and `seq` must both be present or both absent. |
 | `{"v":1,"op":"approve","room":"desk","seq":12}` | A posted result receives `{"ok":true,"outcome":"posted","link":"<review link>"}`, with `link` omitted when absent. An expired result receives `{"ok":true,"outcome":"expired"}`. A closed pull request receives `{"ok":true,"outcome":"closed"}`; a moved head receives `{"ok":true,"outcome":"head_moved"}`. Closed and moved-head items stay held, with the latter marked. |
@@ -237,6 +239,9 @@ reply through serve's outbox and its `Radio::post_once`; closed and moved-head o
 has stopped receiving replies, decline receives `the companion is stopping`; approve still answers its completed
 outcome because the GitHub write already happened. As with other undelivered replies at shutdown (D15), that room
 reply is lost. A late GitHub failure can still leave an accepted review held (gap X15).
+
+Serve records `flight/result/1` replies to its own asks only from the addressed `flight` member, at most 8 per ask
+and 500 asks, in `<state>/asked/`. A store error drops the reply without stopping serve or holding back its cursor.
 
 ## The pr.summarize action
 
