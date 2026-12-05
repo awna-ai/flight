@@ -845,3 +845,81 @@ fn socket_decision_posts_room_reply(op: &str, expected: Status) {
     assert_eq!(status["running"], serde_json::Value::Null);
     companion.stop();
 }
+
+fn cli(home: &Home, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_flight"))
+        .args(args)
+        .env("HOME", &home.path)
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap()
+}
+#[test]
+fn cli_without_companion() {
+    let home = Home::new(false);
+    let out = cli(&home, &["runs"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stderr, b"flight: the companion is not running\n");
+}
+#[test]
+fn cli_socket_commands() {
+    for op in ["approve", "decline"] {
+        let home = Home::new(true);
+        let options = home.setup(0, true, 10);
+        let state = options.state_dir.clone();
+        let companion = Companion::start(options);
+        ready(&state);
+        let seq = home.post(requester(), request("alex", "example/widgets"));
+        assert!(wait_until(|| home.has_status(seq, Status::Held)));
+        let n = seq.to_string();
+        let out = cli(&home, &["held"]);
+        assert!(out.status.success());
+        assert!(String::from_utf8(out.stdout).unwrap().contains("Reviewed."));
+        let out = cli(&home, &["held", "desk", &n]);
+        assert!(out.status.success());
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains("Looks good.")
+        );
+        let out = cli(&home, &["runs"]);
+        assert!(out.status.success());
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains(&format!("desk {seq}"))
+        );
+        let out = cli(&home, &["runs", "--json"]);
+        assert!(out.status.success());
+        let a: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(a["runs"].as_array().unwrap().len(), 1);
+        let out = cli(&home, &[op, "desk", &n]);
+        assert!(out.status.success());
+        assert_eq!(
+            out.stdout,
+            if op == "approve" {
+                b"posted: https://github.com/example/widgets/pull/42#review\n".as_slice()
+            } else {
+                b"declined\n".as_slice()
+            }
+        );
+        let expected = if op == "approve" {
+            Status::Done
+        } else {
+            Status::Declined
+        };
+        assert!(wait_until(|| home.has_status(seq, expected)));
+        assert_eq!(
+            home.posts(seq)
+                .iter()
+                .filter(|p| matches!(p,Post::Result(r) if r.status==expected))
+                .count(),
+            1
+        );
+        let out = cli(&home, &[op, "desk", &n]);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.stderr, b"flight: no such held result\n");
+        companion.stop();
+    }
+}

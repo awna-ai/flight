@@ -55,13 +55,23 @@ fn fail(phrase: &str) -> ! {
     eprintln!("flight: {phrase}");
     std::process::exit(1);
 }
-fn main() {
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("serve")) || args.next().is_some() {
-        eprintln!("usage: flight serve");
-        std::process::exit(2);
-    }
-    if let Err(e) = run() {
-        fail(e.phrase());
+fn main() -> std::process::ExitCode {
+    use flight::cli::{self, Command};
+    let Some(command) = cli::parse(std::env::args_os().skip(1)) else {
+        eprintln!("{}", cli::USAGE);
+        return 2.into();
+    };
+    match command {
+        Command::Serve => {
+            if let Err(e) = run() {
+                fail(e.phrase());
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        Command::Help => {
+            println!("{}", cli::USAGE);
+            std::process::ExitCode::SUCCESS
+        }
+        Command::Socket { request, json } => cli::dispatch(&request, json).into(),
     }
 }
