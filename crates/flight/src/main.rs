@@ -83,6 +83,31 @@ fn main() -> std::process::ExitCode {
             let mut stderr = std::io::stderr().lock();
             cli::request(&request, json, wait, &mut stdout, &mut stderr).into()
         }
+        Command::Init {
+            member,
+            room,
+            from_host,
+            from_name,
+            repos,
+        } => {
+            let mut stdout = std::io::stdout().lock();
+            let mut stderr = std::io::stderr().lock();
+            cli::init::run(
+                &member,
+                &room,
+                &from_host,
+                &from_name,
+                &repos,
+                &mut stdout,
+                &mut stderr,
+            )
+            .into()
+        }
+        Command::Check => {
+            let mut stdout = std::io::stdout().lock();
+            let mut stderr = std::io::stderr().lock();
+            cli::check::run(&mut stdout, &mut stderr).into()
+        }
         Command::Socket { request, json } => {
             let mut stdout = std::io::stdout().lock();
             let mut stderr = std::io::stderr().lock();

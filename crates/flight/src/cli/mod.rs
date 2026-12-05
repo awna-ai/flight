@@ -4,11 +4,21 @@ use std::{
     io::Write,
     time::{Duration, Instant},
 };
+pub mod check;
+pub mod init;
 pub mod show;
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Serve,
     Help,
+    Init {
+        member: String,
+        room: String,
+        from_host: String,
+        from_name: String,
+        repos: Vec<String>,
+    },
+    Check,
     Socket {
         request: Value,
         json: bool,
@@ -19,7 +29,7 @@ pub enum Command {
         wait: Option<Duration>,
     },
 }
-pub const USAGE: &str = "usage: flight serve\n       flight runs [--limit N] [--json]\n       flight runs --asked [--limit N] [--json]\n       flight held [--json] [[--] <room> <seq>]\n       flight approve [--json] [--] <room> <seq>\n       flight decline [--json] [--] <room> <seq>\n       flight request <action> --to <member> --room <room> --repo <owner/name> --pr <n> [--note <text>] [--wait [--timeout <minutes>]] [--json]\n       flight help";
+pub const USAGE: &str = "usage: flight serve\n       flight init --member <name> --room <room id> --from-host <host> --from-name <name> --repo <owner/name>...\n       flight check\n       flight runs [--limit N] [--json]\n       flight runs --asked [--limit N] [--json]\n       flight held [--json] [[--] <room> <seq>]\n       flight approve [--json] [--] <room> <seq>\n       flight decline [--json] [--] <room> <seq>\n       flight request <action> --to <member> --room <room> --repo <owner/name> --pr <n> [--note <text>] [--wait [--timeout <minutes>]] [--json]\n       flight help";
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
     let args: Vec<String> = args
         .into_iter()
@@ -27,6 +37,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
         .collect::<Result<_, _>>()
         .ok()?;
     let (op, rest) = args.split_first()?;
+    if op == "init" {
+        return init::parse(rest);
+    }
+    if op == "check" {
+        return rest.is_empty().then_some(Command::Check);
+    }
     if matches!(op.as_str(), "serve" | "help" | "--help" | "-h") {
         return rest.is_empty().then_some(if op == "serve" {
             Command::Serve
@@ -317,6 +333,77 @@ mod tests {
     use super::*;
     fn p(s: &str) -> Option<Command> {
         parse(s.split_whitespace().map(OsString::from))
+    }
+    #[test]
+    fn init_and_check_parse() {
+        let flags = [
+            ("--member", "worker"),
+            ("--room", "desk"),
+            ("--from-host", "host"),
+            ("--from-name", "sender"),
+            ("--repo", "owner/project"),
+        ];
+        let args = |pairs: &[(&str, &str)]| {
+            std::iter::once(OsString::from("init"))
+                .chain(
+                    pairs
+                        .iter()
+                        .flat_map(|(k, v)| [OsString::from(k), OsString::from(v)]),
+                )
+                .collect::<Vec<_>>()
+        };
+        assert!(parse(args(&flags)).is_some());
+        let mut two = args(&flags);
+        two.extend(["--repo", "owner/other"].map(OsString::from));
+        assert_eq!(
+            parse(two),
+            Some(Command::Init {
+                member: "worker".into(),
+                room: "desk".into(),
+                from_host: "host".into(),
+                from_name: "sender".into(),
+                repos: vec!["owner/project".into(), "owner/other".into()],
+            })
+        );
+        for i in 0..flags.len() {
+            let mut missing = flags.to_vec();
+            missing.remove(i);
+            assert!(parse(args(&missing)).is_none(), "missing {i}");
+            let mut repeated = flags.to_vec();
+            repeated.push(flags[i]);
+            assert!(parse(args(&repeated)).is_none(), "repeated {i}");
+        }
+        for (i, bad) in [
+            (0, ""),
+            (1, "bad/room"),
+            (2, "\n"),
+            (3, " leading"),
+            (4, "bad"),
+        ] {
+            let mut invalid = flags;
+            invalid[i].1 = bad;
+            assert!(parse(args(&invalid)).is_none());
+        }
+        for extra in [
+            vec!["--other", "value"],
+            vec!["extra"],
+            vec!["--repo", "OWNER/PROJECT"],
+            vec!["--repo"],
+        ] {
+            let mut invalid = args(&flags);
+            invalid.extend(extra.into_iter().map(OsString::from));
+            assert!(parse(invalid).is_none());
+        }
+        let mut many = args(&flags);
+        for i in 0..16 {
+            many.extend([
+                OsString::from("--repo"),
+                OsString::from(format!("owner/project{i}")),
+            ]);
+        }
+        assert!(parse(many).is_none());
+        assert_eq!(p("check"), Some(Command::Check));
+        assert!(p("check extra").is_none());
     }
     #[test]
     fn failing_writers_keep_answer_code() {

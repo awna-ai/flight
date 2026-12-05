@@ -26,14 +26,17 @@ needs its local daemon running to read requests and post replies.
 ## Commands
 
 - `flight serve` runs the companion.
+- `flight init --member <name> --room <room id> --from-host <host> --from-name <name> --repo <owner/name>...` writes a private starter config and a read-only allowlist.
+- `flight check` shows each flight's allowlist; it warns but never refuses on a broad rule.
 - `flight runs [--limit N] [--json]` lists recent runs; N is 1 to 500.
 - `flight runs --asked [--limit N] [--json]` lists recent requests and their latest replies.
 - `flight request <action> --to <member> --room <room> --repo <owner/name> --pr <n> [--note <text>] [--wait [--timeout <minutes>]] [--json]` asks another companion; `--wait` polls for a final reply.
 - `flight held [--json] [[--] <room> <seq>]` lists held results or shows one in full.
 - `flight approve [--json] [--] <room> <seq>` posts a held result when it is still eligible.
 - `flight decline [--json] [--] <room> <seq>` removes a held result and replies in the room.
+- `flight help` shows usage.
 
-`flight help`, `flight --help` and `flight -h` show usage. Exit codes are 0 for success,
+`flight --help` and `flight -h` also show usage. Exit codes are 0 for success,
 1 for failure, 2 for usage errors and 3 when approval did not post because the result
 expired, the pull request closed or its head moved. Exit 4 means a request was answered without `done`
 (declined, not taken, busy or failed); exit 5 means `--wait` reached its time limit with no final answer.

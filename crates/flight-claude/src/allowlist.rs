@@ -11,6 +11,17 @@ pub const ALLOWLIST_MAX_BYTES: usize = 65_536;
 pub struct CheckedAllowlist {
     pub tools: String,
     pub settings: String,
+    permissions: Permissions,
+}
+impl CheckedAllowlist {
+    /// Return allow, deny and ask rules, preserving each list's file order.
+    pub fn rules(&self) -> [&[String]; 3] {
+        [
+            &self.permissions.allow,
+            &self.permissions.deny,
+            &self.permissions.ask,
+        ]
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,7 +30,7 @@ struct Allowlist {
     _schema: String,
     permissions: Permissions,
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Permissions {
     #[serde(default)]
@@ -30,8 +41,8 @@ struct Permissions {
     ask: Vec<String>,
 }
 #[derive(Serialize)]
-struct Settings {
-    permissions: Permissions,
+struct Settings<'a> {
+    permissions: &'a Permissions,
 }
 fn tool_name(rule: &str) -> Result<&str, AgentError> {
     let invalid = AgentError::refused("the allowlist holds an invalid rule");
@@ -96,7 +107,13 @@ pub fn read_allowlist(path: &Path) -> Result<CheckedAllowlist, AgentError> {
         }
     }
     let tools = names.join(",");
-    let settings = serde_json::to_string(&Settings { permissions })
-        .map_err(|_| AgentError::refused("the allowlist is not valid JSON"))?;
-    Ok(CheckedAllowlist { tools, settings })
+    let settings = serde_json::to_string(&Settings {
+        permissions: &permissions,
+    })
+    .map_err(|_| AgentError::refused("the allowlist is not valid JSON"))?;
+    Ok(CheckedAllowlist {
+        tools,
+        settings,
+        permissions,
+    })
 }
