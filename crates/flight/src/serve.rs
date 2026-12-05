@@ -1127,7 +1127,9 @@ mod tests {
         collections::BTreeMap,
         fs,
         os::unix::fs::{MetadataExt, PermissionsExt},
+        sync::atomic::AtomicU64,
     };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     fn message(seq: u64, body: &str) -> Message {
         Message {
             seq,
@@ -1188,12 +1190,13 @@ mod tests {
     impl Folder {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
-                "fl-unit-{}-{}",
+                "fl-unit-{}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
